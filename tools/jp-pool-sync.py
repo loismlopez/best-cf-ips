@@ -101,6 +101,48 @@ def ordered_candidates(cands, offset, alive_map, prev_pool):
 
 
 
+
+def parse_ip_list(path):
+    """名单文件：每行 IP 或 IP:端口，# 后为注释；返回 [(ip, port|None)] 保序去重。"""
+    out, seen = [], set()
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        token = line.split("#")[0].strip()
+        if not token:
+            continue
+        m = re.match(r"^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{2,5}))?$", token)
+        if not m:
+            print(f"WARN ip list bad line skipped: {token}")
+            continue
+        ip, port = m.group(1), int(m.group(2)) if m.group(2) else None
+        try:
+            ipaddress.IPv4Address(ip)
+        except ValueError:
+            print(f"WARN ip list bad ip skipped: {token}")
+            continue
+        if (ip, port) not in seen:
+            seen.add((ip, port))
+            out.append((ip, port))
+    return out
+
+
+def apply_ip_lists(cands, blacklist, favorites):
+    """拉黑优先于收藏。收藏不在候选里也注入（默认 443），按名单顺序排前列。"""
+    def blocked(c):
+        return any(c[0] == ip and (port is None or c[1] == port)
+                   for ip, port in blacklist)
+    kept = [c for c in cands if not blocked(c)]
+    fav = []
+    for ip, port in favorites:
+        cand = (ip, port or 443)
+        if not blocked(cand) and cand not in fav:
+            fav.append(cand)
+    rest = [c for c in kept if c not in fav]
+    print(f"OK ip lists: blacklist {len(cands) - len(kept)} dropped, "
+          f"favorites {len(fav)} pinned")
+    return fav, rest
+
 def geo_exclude(cands, state):
     """按候选 IP 注册地排除 HK/CN，ip-api 批量查询 + 状态缓存；查询失败不误杀。"""
     cache = state.get("geo", {})
@@ -414,6 +456,10 @@ def main():
             state = {}
     prev_pool = state.get("pool", [])
     cands = geo_exclude(parse_all(fetch_text(args.url)), state)
+    fav, cands = apply_ip_lists(
+        cands,
+        parse_ip_list(prov.parent / (prov.stem + "-blacklist.txt")),
+        parse_ip_list(prov.parent / (prov.stem + "-favorites.txt")))
     if not alive_map and prev_pool and not args.offset:
         by_name = {f"{i}:{p}": (i, p) for i, p in cands}
         prev_ips = [by_name[n] for n in prev_pool if n in by_name]
@@ -425,7 +471,7 @@ def main():
             ordered, alive_names = ordered_candidates(cands, args.offset, alive_map, prev_pool)
     else:
         ordered, alive_names = ordered_candidates(cands, args.offset, alive_map, prev_pool)
-    ips = trace_rank(ordered, args.cap)
+    ips = fav[:args.cap] + trace_rank(ordered, args.cap - len(fav[:args.cap]))
     kept = sum(1 for i, p in ips if f"{i}:{p}" in alive_names)
     if len(ips) < MIN_OK:
         fail(f"only {len(ips)} usable IPs (<{MIN_OK}), keep old pool")
