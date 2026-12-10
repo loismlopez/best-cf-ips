@@ -59,7 +59,7 @@ def fetch_text(url_override):
     return "\n".join(texts)
 
 
-def parse_ips(text, offset=0, cap=CAP):
+def parse_all(text):
     out, seen = [], set()
     for m in re.finditer(r"(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})#JP", text):
         ip, port = m.group(1), int(m.group(2))
@@ -69,10 +69,27 @@ def parse_ips(text, offset=0, cap=CAP):
             continue
         seen.add((ip, port))
         out.append((ip, port))
-    out = out[offset:offset + cap]
+    return out
+
+
+def parse_ips(text, offset=0, cap=CAP):
+    out = parse_all(text)[offset:offset + cap]
     if len(out) < MIN_OK:
         fail(f"only {len(out)} usable IPs at offset {offset} (<{MIN_OK}), keep old pool")
     return out
+
+
+def select_pool(cands, offset, cap, alive_map, prev_pool):
+    """活节点保留 + 未试候选轮换进池，死节点淘汰。无反馈时退回静态切片。"""
+    if offset or not alive_map:
+        return cands[offset:offset + cap], 0
+    alive = sorted((c for c in cands if f"{c[0]}:{c[1]}" in alive_map),
+                   key=lambda c: alive_map[f"{c[0]}:{c[1]}"])[:35]
+    prev = set(prev_pool)
+    fresh = [c for c in cands if c not in alive and f"{c[0]}:{c[1]}" not in prev]
+    retry = [c for c in cands if c not in alive and f"{c[0]}:{c[1]}" in prev]
+    pool = (alive + fresh + retry)[:cap]
+    return pool, len(alive)
 
 
 def template_params(cfg_text):
@@ -149,6 +166,13 @@ def patch_group(lines, name, keep_auto, provider_name):
 def ensure_config(cfg_path, provider_name, provider_file):
     text = cfg_path.read_text(encoding="utf-8")
     if provider_name in text and re.search(r"^proxy-providers:", text, re.M):
+        if "www.gstatic.com/generate_204" in text:
+            tmp = cfg_path.with_suffix(".tmp-jppool")
+            tmp.write_text(text.replace("www.gstatic.com/generate_204",
+                                         "cp.cloudflare.com/generate_204"), encoding="utf-8")
+            os.replace(tmp, cfg_path)
+            print("OK test url gstatic -> cp.cloudflare")
+            return True
         return False
     # 旧节点名在两组之外还有引用就中止，避免重载时 unknown proxy
     old_names = set(re.findall(r"^- name: (\d{1,3}(?:\.\d{1,3}){3}:\d+)\s*$", text, re.M))
@@ -170,7 +194,7 @@ def ensure_config(cfg_path, provider_name, provider_file):
             f"    path: ./proxy_provider/{provider_file}\n"
             "    health-check:\n"
             "      enable: true\n"
-            "      url: http://www.gstatic.com/generate_204\n"
+            "      url: http://cp.cloudflare.com/generate_204\n"
             "      interval: 300\n"
             "      lazy: true\n"
         )
@@ -209,17 +233,6 @@ def main():
     if not cfg.exists():
         fail(f"config not found: {cfg}")
     cfg_text = cfg.read_text(encoding="utf-8")
-    ips = parse_ips(fetch_text(args.url), args.offset, args.cap)
-    t = template_params(cfg_text)
-    content = render_provider(ips, t)
-    prov.parent.mkdir(parents=True, exist_ok=True)
-    changed = not prov.exists() or prov.read_text(encoding="utf-8") != content
-    if changed:
-        tmp = prov.with_suffix(".tmp")
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, prov)
-    print(f"OK provider {len(ips)} nodes, first {ips[0][0]}:{ips[0][1]}, changed={changed}")
-    patched = ensure_config(cfg, args.provider_name, prov.name)
     running = ""
     for proc in Path("/proc").glob("[0-9]*/cmdline"):
         try:
@@ -230,11 +243,45 @@ def main():
         if m:
             running = m.group(0)
             break
+    m = re.search(r"^secret:\s*(\S+)\s*$", cfg_text, re.M)
+    secret = m.group(1) if m else ""
+    alive_map = {}
+    if not args.no_api and running == str(cfg) and not args.offset:
+        try:
+            _, body = api("GET", f"/providers/proxies/{args.provider_name}", secret)
+            for px in json.loads(body).get("proxies", []):
+                hist = px.get("history") or []
+                delay = hist[-1].get("delay", 0) if hist else 0
+                if px.get("alive") and delay:
+                    alive_map[px["name"]] = delay
+        except Exception as e:  # noqa: BLE001
+            print(f"WARN feedback unavailable: {e}")
+    state_path = prov.parent / (prov.stem + "-state.json")
+    prev_pool = []
+    if state_path.exists():
+        try:
+            prev_pool = json.loads(state_path.read_text(encoding="utf-8")).get("pool", [])
+        except Exception:  # noqa: BLE001
+            prev_pool = []
+    cands = parse_all(fetch_text(args.url))
+    ips, kept = select_pool(cands, args.offset, args.cap, alive_map, prev_pool)
+    if len(ips) < MIN_OK:
+        fail(f"only {len(ips)} usable IPs (<{MIN_OK}), keep old pool")
+    print(f"OK candidates {len(cands)}, alive kept {kept}")
+    t = template_params(cfg_text)
+    content = render_provider(ips, t)
+    prov.parent.mkdir(parents=True, exist_ok=True)
+    changed = not prov.exists() or prov.read_text(encoding="utf-8") != content
+    if changed:
+        tmp = prov.with_suffix(".tmp")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, prov)
+    print(f"OK provider {len(ips)} nodes, first {ips[0][0]}:{ips[0][1]}, changed={changed}")
+    patched = ensure_config(cfg, args.provider_name, prov.name)
+    state_path.write_text(json.dumps({"pool": [f"{i}:{p}" for i, p in ips]}), encoding="utf-8")
     if args.no_api or running != str(cfg):
         print(f"VERIFY OK (api skipped, running={running or 'unknown'})")
         return
-    m = re.search(r"^secret:\s*(\S+)\s*$", cfg_text, re.M)
-    secret = m.group(1) if m else ""
     try:
         if patched:
             st, _ = api("PUT", "/configs?force=true", secret, {"path": str(cfg)})
