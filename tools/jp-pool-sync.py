@@ -172,7 +172,7 @@ def ensure_config(cfg_path, provider_name, provider_file):
                                          "cp.cloudflare.com/generate_204"), encoding="utf-8")
             os.replace(tmp, cfg_path)
             print("OK test url gstatic -> cp.cloudflare")
-            return True
+            return False
         return False
     # 旧节点名在两组之外还有引用就中止，避免重载时 unknown proxy
     old_names = set(re.findall(r"^- name: (\d{1,3}(?:\.\d{1,3}){3}:\d+)\s*$", text, re.M))
@@ -264,7 +264,16 @@ def main():
         except Exception:  # noqa: BLE001
             prev_pool = []
     cands = parse_all(fetch_text(args.url))
-    ips, kept = select_pool(cands, args.offset, args.cap, alive_map, prev_pool)
+    if not alive_map and prev_pool and not args.offset:
+        by_name = {f"{i}:{p}": (i, p) for i, p in cands}
+        ips = [by_name[n] for n in prev_pool if n in by_name]
+        kept = 0
+        if len(ips) < MIN_OK:
+            ips, kept = select_pool(cands, args.offset, args.cap, alive_map, prev_pool)
+        else:
+            print("OK feedback empty, keep previous pool")
+    else:
+        ips, kept = select_pool(cands, args.offset, args.cap, alive_map, prev_pool)
     if len(ips) < MIN_OK:
         fail(f"only {len(ips)} usable IPs (<{MIN_OK}), keep old pool")
     print(f"OK candidates {len(cands)}, alive kept {kept}")
@@ -284,9 +293,9 @@ def main():
         return
     try:
         if patched:
-            st, _ = api("PUT", "/configs?force=true", secret, {"path": str(cfg)})
-            print(f"OK reload config HTTP {st}")
-        elif changed:
+            print("WARN config patched; restart OpenClash in LuCI to apply (API reload breaks traffic takeover)")
+            return
+        if changed:
             st, _ = api("PUT", f"/providers/proxies/{args.provider_name}", secret)
             print(f"OK provider update HTTP {st}")
         st, body = api("GET", f"/providers/proxies/{args.provider_name}", secret)
