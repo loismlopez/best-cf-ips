@@ -63,11 +63,37 @@ def ordered_ips(text: str, skip_header: bool = False) -> list[tuple[str, int, st
             if ip.startswith("104."):
                 continue
             p = int(port) if port else 443
-            if 1 <= p <= 65535 and (ip, p) not in seen:
+            if p not in (443, 8443, 2053, 2083, 2087, 2096, 8080, 8880, 2052, 2082, 2086, 2095):
+                continue
+            if (ip, p) not in seen:
                 seen.add((ip, p))
                 out.append((ip, p, line))
     return out
 
+
+
+def diversify(ordered):
+    """源间轮转 + 每 /24 最多 2 个进前排，余者后置不删。
+    修旧设计缺陷：单源整段（如 108.162.198.1-19）填满头部，
+    同段路由一堵 top20 全灭；多源共识也无从体现。"""
+    from collections import OrderedDict
+    groups = OrderedDict()
+    for item in ordered:
+        groups.setdefault(item[2], []).append(item)
+    mixed = []
+    while any(groups.values()):
+        for g in groups.values():
+            if g:
+                mixed.append(g.pop(0))
+    head, tail, per24 = [], [], {}
+    for item in mixed:
+        p24 = ".".join(item[0].split(".")[:3])
+        if per24.get(p24, 0) < 2:
+            per24[p24] = per24.get(p24, 0) + 1
+            head.append(item)
+        else:
+            tail.append(item)
+    return head + tail
 
 def main() -> None:
     ap = argparse.ArgumentParser()
@@ -135,6 +161,7 @@ def main() -> None:
     except Exception as e:  # noqa: BLE001
         print(f"FAIL love-ztm: {e}")
 
+    ordered = diversify(ordered)
     print(f"{region} total: {len(ordered)}")
     stamp = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
     with open(out_dir / f"result-{region}.csv", "w", encoding="utf-8") as f:
@@ -145,7 +172,7 @@ def main() -> None:
         take = ordered[:n]
         if not take:
             continue
-        lines = [f"# {len(take)} best cf ips scanned at {stamp} ({REGION}, China-measured order)", ""]
+        lines = [f"# {len(take)} best cf ips scanned at {stamp} ({REGION}, source order diversified)", ""]
         for ip, port, _source, _note in take:
             lines.append(f"{ip}:{port}#{REGION} {FLAGS[REGION]}")
             lines.append("")
