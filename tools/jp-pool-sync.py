@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """jp-pool-sync: best-cf-ips JP 文本 -> Mihomo proxy-provider，自动同步。
 
-每 6 小时 cron 跑一次（workflow 更新后 17 分钟）：
-  1. 拉 top100-jp.txt（raw 优先，jsDelivr 兜底），取前 50 个标准端口 IP
-  2. 模板克隆自运行配置里第一个 vless 节点（uuid/SNI/WS 参数不出路由器）
-  3. 原子写 /etc/openclash/proxy_provider/jp-pool.yaml
-  4. 配置里没有 jp-pool provider 时自愈补丁：自动选择/节点选择改 use provider，
-     补 proxy-providers 段，备份后调 API 重载；已有则只调 provider 更新 API
+主池每小时 cron 跑一次（--cap 30），第二池每 6 小时（--offset 50）：
+  1. 拉 top100-jp.txt + top50-jp-speed.txt（raw 优先，jsDelivr 兜底），合并去重
+  2. 注册地排除 HK/CN；活节点反馈保留 + 未试候选轮换；trace 落点 JP 优先、HK 剔除并补位
+  3. 模板克隆自运行配置里第一个 vless 节点（uuid/SNI/WS 参数不出路由器）
+  4. 原子写 provider 文件；配置缺 provider 时自愈补丁（自动选择/节点选择改 use provider），
+     补丁后只提示 LuCI 重启、绝不 API 重载配置（会弄乱 OpenClash 流量接管）；
+     已有 provider 则只调 provider 更新 API
 失败一律保留旧池不动，打印 FAIL 原因，退出码 1。
 """
 import argparse
+import fcntl
+import ipaddress
+import time
 import socket
 import ssl
 from concurrent.futures import ThreadPoolExecutor
@@ -68,6 +72,10 @@ def parse_all(text):
         ip, port = m.group(1), int(m.group(2))
         if port not in STD_PORTS or ip.startswith("104."):
             continue
+        try:
+            ipaddress.IPv4Address(ip)
+        except ValueError:
+            continue
         if (ip, port) in seen:
             continue
         seen.add((ip, port))
@@ -75,31 +83,32 @@ def parse_all(text):
     return out
 
 
-def parse_ips(text, offset=0, cap=CAP):
-    out = parse_all(text)[offset:offset + cap]
-    if len(out) < MIN_OK:
-        fail(f"only {len(out)} usable IPs at offset {offset} (<{MIN_OK}), keep old pool")
-    return out
 
+def ordered_candidates(cands, offset, alive_map, prev_pool):
+    """候选全序：活节点（按延迟）> 未试候选 > 试过未活；无反馈时静态顺序。
 
-def select_pool(cands, offset, cap, alive_map, prev_pool):
-    """活节点保留 + 未试候选轮换进池，死节点淘汰。无反馈时退回静态切片。"""
+    返回 (全序列表, 活节点名集合)。截断到 cap 在 trace 落点排序之后做，
+    这样 HK 节点被剔除时能从储备里补位，而不是池子直接缩水。
+    """
     if offset or not alive_map:
-        return cands[offset:offset + cap], 0
+        return list(cands[offset:]), set()
     alive = sorted((c for c in cands if f"{c[0]}:{c[1]}" in alive_map),
                    key=lambda c: alive_map[f"{c[0]}:{c[1]}"])[:35]
     prev = set(prev_pool)
     fresh = [c for c in cands if c not in alive and f"{c[0]}:{c[1]}" not in prev]
     retry = [c for c in cands if c not in alive and f"{c[0]}:{c[1]}" in prev]
-    pool = (alive + fresh + retry)[:cap]
-    return pool, len(alive)
+    return alive + fresh + retry, {f"{c[0]}:{c[1]}" for c in alive}
 
 
 
 def geo_exclude(cands, state):
     """按候选 IP 注册地排除 HK/CN，ip-api 批量查询 + 状态缓存；查询失败不误杀。"""
     cache = state.get("geo", {})
-    unknown = [ip for ip, _ in cands if ip not in cache]
+    now = int(time.time())
+    def fresh(ip):
+        v = cache.get(ip)
+        return isinstance(v, list) and len(v) == 2 and now - v[1] < 30 * 86400
+    unknown = [ip for ip, _ in cands if not fresh(ip)]
     for i in range(0, len(unknown), 100):
         batch = unknown[i:i + 100]
         try:
@@ -109,12 +118,12 @@ def geo_exclude(cands, state):
                 headers={"Content-Type": "application/json", "User-Agent": "jp-pool-sync"})
             with urllib.request.urlopen(req, timeout=20) as r:
                 for row in json.loads(r.read().decode()):
-                    cache[row["query"]] = row.get("countryCode", "")
+                    cache[row["query"]] = [row.get("countryCode", ""), now]
         except Exception as e:  # noqa: BLE001
             print(f"WARN geo lookup unavailable: {e}")
             break
     state["geo"] = cache
-    kept = [(ip, p) for ip, p in cands if cache.get(ip) not in ("HK", "CN")]
+    kept = [(ip, p) for ip, p in cands if (cache.get(ip) or [""])[0] not in ("HK", "CN")]
     print(f"OK geo filter HK/CN: {len(cands)} -> {len(kept)}")
     return kept
 
@@ -122,7 +131,7 @@ def geo_exclude(cands, state):
 def trace_loc(ip, port):
     try:
         raw = socket.create_connection((ip, port), timeout=5)
-        ctx = ssl._create_unverified_context()
+        ctx = ssl.create_default_context()
         with ctx.wrap_socket(raw, server_hostname="www.cloudflare.com") as ss:
             ss.settimeout(5)
             ss.sendall(b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n")
@@ -140,17 +149,38 @@ def trace_loc(ip, port):
         return "", ""
 
 
-def trace_exclude(pool):
-    """按 CF 落点排除 HK；若九成同落 HK 多半是本地截获失真，整批放行不误杀。"""
+JP_COLOS = {"NRT", "KIX", "HND", "NGO", "FUK", "CTS", "OKA", "SDJ", "HIJ"}
+
+
+def trace_rank(ordered, cap):
+    """按 CF 落点排序截断：JP 落点优先，其次其他已知落点，未知殿后，HK 剔除。
+
+    全候选探测（约 80 个、20 并发，每小时一次），HK 被剔后由储备补位，池子不缩水。
+    若九成已知落点同为 HK，多半是本地截获失真，整批按原序放行不误杀。
+    层内保持原序（活节点即延迟序），url-test 在 JP 层里选最快，不会选到 HK。
+    """
+    probe = list(ordered)
     with ThreadPoolExecutor(max_workers=20) as ex:
-        results = list(ex.map(lambda c: trace_loc(c[0], c[1]), pool))
-    hk = [c for c, (loc, colo) in zip(pool, results) if loc == "HK" or colo == "HKG"]
+        results = list(ex.map(lambda c: trace_loc(c[0], c[1]), probe))
     known = sum(1 for loc, colo in results if loc or colo)
-    if hk and len(hk) < max(2, known * 0.9):
-        print(f"OK trace filter HK: drop {len(hk)}")
-        return [c for c in pool if c not in hk]
-    print(f"OK trace filter HK: drop 0 (known {known}/{len(pool)})")
-    return pool
+    hk = [c for c, (loc, colo) in zip(probe, results) if loc == "HK" or colo == "HKG"]
+    if hk and known >= 3 and len(hk) / known >= 0.9:
+        print(f"OK trace rank: HK {len(hk)}/{known} known, suspected interception, keep order")
+        return probe[:cap]
+    jp, other, unknown = [], [], []
+    for c, (loc, colo) in zip(probe, results):
+        if loc == "HK" or colo == "HKG":
+            continue
+        if loc == "JP" or colo in JP_COLOS:
+            jp.append(c)
+        elif loc or colo:
+            other.append(c)
+        else:
+            unknown.append(c)
+    ranked = jp + other + unknown
+    print(f"OK trace rank JP {len(jp)} other {len(other)} unknown {len(unknown)} "
+          f"drop HK {len(hk)} (known {known}/{len(probe)})")
+    return ranked[:cap]
 
 def template_params(cfg_text):
     m = re.search(
@@ -202,70 +232,114 @@ def group_span(lines, name):
     return s, e
 
 
+
+def group_use_entries(block):
+    """组块 use: 列表的精确条目。"""
+    entries, in_use = [], False
+    for l in block:
+        if re.match(r"^\s+use:\s*$", l):
+            in_use = True
+            continue
+        if in_use:
+            m = re.match(r"^\s+-\s+(\S+)\s*$", l)
+            if m:
+                entries.append(m.group(1))
+            elif re.match(r"^\s+\w[\w-]*:", l):
+                in_use = False
+    return entries
+
+
 def patch_group(lines, name, keep_auto, provider_name):
     s, e = group_span(lines, name)
     block = lines[s:e]
-    if any(provider_name in l for l in block):
+    if provider_name in group_use_entries(block):
         return lines, False
-    out, i = [], 0
+    out, i, inserted = [], 0, False
     while i < len(block):
         if re.match(r"^\s+proxies:\s*$", block[i]):
             i += 1
             while i < len(block) and re.match(r"^\s+- ", block[i]):
                 i += 1
             if keep_auto:
-                out += ["  proxies:", "  - 自动选择", "  use:", f"  - {provider_name}"]
-            else:
-                out += ["  use:", f"  - {provider_name}"]
+                out += ["  proxies:", "  - 自动选择"]
+            out += ["  use:", f"  - {provider_name}"]
+            inserted = True
+            continue
+        if re.match(r"^\s+use:\s*$", block[i]):
+            out.append(block[i])
+            out.append(f"  - {provider_name}")
+            inserted = True
+            i += 1
             continue
         out.append(block[i])
         i += 1
+    if not inserted:
+        out += ["  use:", f"  - {provider_name}"]
     return lines[:s] + out + lines[e:], True
 
 
-def ensure_config(cfg_path, provider_name, provider_file):
-    text = cfg_path.read_text(encoding="utf-8")
-    if provider_name in text and re.search(r"^proxy-providers:", text, re.M):
-        if "www.gstatic.com/generate_204" in text:
-            tmp = cfg_path.with_suffix(".tmp-jppool")
-            tmp.write_text(text.replace("www.gstatic.com/generate_204",
-                                         "cp.cloudflare.com/generate_204"), encoding="utf-8")
-            os.replace(tmp, cfg_path)
-            print("OK test url gstatic -> cp.cloudflare")
-            return False
-        return False
-    # 旧节点名在两组之外还有引用就中止，避免重载时 unknown proxy
+def provider_def_span(lines, provider_name):
+    """proxy-providers 段内 provider_name 定义块 [start,end)，无则 None。"""
+    top = next((i for i, l in enumerate(lines) if re.match(r"^proxy-providers:\s*$", l)), None)
+    if top is None:
+        return None
+    for i in range(top + 1, len(lines)):
+        if re.match(r"^[A-Za-z][\w-]*:", lines[i]):
+            break
+        if re.match(r"^  " + re.escape(provider_name) + r":\s*$", lines[i]):
+            e = i + 1
+            while e < len(lines) and (lines[e].startswith("    ") or not lines[e].strip()):
+                e += 1
+            return i, e
+    return None
+
+
+def plan_config(text, provider_name, provider_file):
+    """纯函数：返回 (新文本, 是否变更)。分别检查 provider 定义/路径/两组引用，缺什么补什么。"""
+    lines = text.replace("www.gstatic.com/generate_204",
+                         "cp.cloudflare.com/generate_204").splitlines()
     old_names = set(re.findall(r"^- name: (\d{1,3}(?:\.\d{1,3}){3}:\d+)\s*$", text, re.M))
-    lines = text.splitlines()
     spans = [group_span(lines, "自动选择"), group_span(lines, "节点选择")]
     outside = [l for i, l in enumerate(lines)
                if not any(s <= i < e for s, e in spans) and not l.startswith("- name:")]
     refs = [n for n in old_names if any(n in l for l in outside)]
     if refs:
         fail(f"{len(refs)} old node names referenced outside the two groups, abort patch")
-    lines, c1 = patch_group(lines, "自动选择", keep_auto=False, provider_name=provider_name)
-    lines, c2 = patch_group(lines, "节点选择", keep_auto=True, provider_name=provider_name)
+    lines, _ = patch_group(lines, "自动选择", keep_auto=False, provider_name=provider_name)
+    lines, _ = patch_group(lines, "节点选择", keep_auto=True, provider_name=provider_name)
+    want_path = f"./proxy_provider/{provider_file}"
+    span = provider_def_span(lines, provider_name)
+    if span is None:
+        block = [f"  {provider_name}:", "    type: file", f"    path: {want_path}",
+                 "    health-check:", "      enable: true",
+                 "      url: http://cp.cloudflare.com/generate_204",
+                 "      interval: 300", "      lazy: true"]
+        top = next((i for i, l in enumerate(lines)
+                    if re.match(r"^proxy-providers:\s*$", l)), None)
+        if top is None:
+            lines += ["", "proxy-providers:"] + block
+        else:
+            lines = lines[:top + 1] + block + lines[top + 1:]
+    else:
+        s0, e0 = span
+        for i in range(s0, e0):
+            if re.match(r"^    path:", lines[i]):
+                lines[i] = f"    path: {want_path}"
     new = "\n".join(lines).rstrip() + "\n"
-    if not re.search(r"^proxy-providers:", new, re.M):
-        new += (
-            "\nproxy-providers:\n"
-            f"  {provider_name}:\n"
-            "    type: file\n"
-            f"    path: ./proxy_provider/{provider_file}\n"
-            "    health-check:\n"
-            "      enable: true\n"
-            "      url: http://cp.cloudflare.com/generate_204\n"
-            "      interval: 300\n"
-            "      lazy: true\n"
-        )
-    bak = cfg_path.with_suffix(cfg_path.suffix + ".bak-jppool")
-    if not bak.exists():
-        bak.write_text(text, encoding="utf-8")
-    tmp = cfg_path.with_suffix(".tmp-jppool")
-    tmp.write_text(new, encoding="utf-8")
-    os.replace(tmp, cfg_path)
-    print(f"OK config patched (groups {c1}/{c2}), backup {bak.name}")
-    return True
+    chk = new.splitlines()
+    if provider_def_span(chk, provider_name) is None:
+        fail("planned config missing provider definition")
+    for g in ("自动选择", "节点选择"):
+        gs, ge = group_span(chk, g)
+        if provider_name not in group_use_entries(chk[gs:ge]):
+            fail(f"planned config group {g} does not use {provider_name}")
+    return new, new != text
+
+
+def atomic_write(path, content):
+    tmp = path.with_name(path.name + ".tmp-jppool")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def api(method, path, secret, body=None):
@@ -289,19 +363,34 @@ def main():
     ap.add_argument("--provider-name", default="jp-pool")
     ap.add_argument("--no-api", action="store_true")
     args = ap.parse_args()
+    if args.offset < 0:
+        fail("offset must be >= 0")
+    if not MIN_OK <= args.cap <= 100:
+        fail(f"cap must be {MIN_OK}..100")
     cfg, prov = Path(args.config), Path(args.provider)
+    lock_fh = open(f"/tmp/jp-pool-sync-{args.provider_name}.lock", "w")
+    try:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fail("another jp-pool-sync instance is running")
     if not cfg.exists():
         fail(f"config not found: {cfg}")
     cfg_text = cfg.read_text(encoding="utf-8")
     running = ""
     for proc in Path("/proc").glob("[0-9]*/cmdline"):
         try:
-            cmd = proc.read_bytes().replace(b"\0", b" ").decode("utf-8", "ignore")
+            argv = [a.decode("utf-8", "ignore")
+                    for a in proc.read_bytes().split(b"\0") if a]
         except Exception:  # noqa: BLE001
             continue
-        m = re.search(r"/etc/openclash/[^ ]+\.yaml", cmd)
-        if m:
-            running = m.group(0)
+        if not argv or not any(k in Path(argv[0]).name.lower()
+                               for k in ("mihomo", "clash")):
+            continue
+        for i, a in enumerate(argv):
+            if a == "-f" and i + 1 < len(argv):
+                running = str(Path(argv[i + 1]).resolve())
+                break
+        if running:
             break
     m = re.search(r"^secret:\s*(\S+)\s*$", cfg_text, re.M)
     secret = m.group(1) if m else ""
@@ -327,37 +416,57 @@ def main():
     cands = geo_exclude(parse_all(fetch_text(args.url)), state)
     if not alive_map and prev_pool and not args.offset:
         by_name = {f"{i}:{p}": (i, p) for i, p in cands}
-        ips = [by_name[n] for n in prev_pool if n in by_name][:args.cap]
-        kept = 0
-        if len(ips) < MIN_OK:
-            ips, kept = select_pool(cands, args.offset, args.cap, alive_map, prev_pool)
-        else:
+        prev_ips = [by_name[n] for n in prev_pool if n in by_name]
+        if len(prev_ips) >= MIN_OK:
             print("OK feedback empty, keep previous pool")
+            ordered = prev_ips + [c for c in cands if c not in prev_ips]
+            alive_names = set()
+        else:
+            ordered, alive_names = ordered_candidates(cands, args.offset, alive_map, prev_pool)
     else:
-        ips, kept = select_pool(cands, args.offset, args.cap, alive_map, prev_pool)
-    ips = trace_exclude(ips)
+        ordered, alive_names = ordered_candidates(cands, args.offset, alive_map, prev_pool)
+    ips = trace_rank(ordered, args.cap)
+    kept = sum(1 for i, p in ips if f"{i}:{p}" in alive_names)
     if len(ips) < MIN_OK:
         fail(f"only {len(ips)} usable IPs (<{MIN_OK}), keep old pool")
     print(f"OK candidates {len(cands)}, alive kept {kept}")
     t = template_params(cfg_text)
     content = render_provider(ips, t)
+    if content.count("- name:") != len(ips):
+        fail("rendered provider node count mismatch, keep old pool")
+    new_cfg, patched = plan_config(cfg_text, args.provider_name, prov.name)
     prov.parent.mkdir(parents=True, exist_ok=True)
-    changed = not prov.exists() or prov.read_text(encoding="utf-8") != content
+    old_prov = prov.read_text(encoding="utf-8") if prov.exists() else None
+    changed = old_prov != content
+    bak = cfg.with_suffix(cfg.suffix + ".bak-jppool")
+    if patched and not bak.exists():
+        bak.write_text(cfg_text, encoding="utf-8")
+    # 提交：provider + 配置；API 失败回滚两文件
     if changed:
-        tmp = prov.with_suffix(".tmp")
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, prov)
+        atomic_write(prov, content)
+    if patched:
+        atomic_write(cfg, new_cfg)
+        print(f"OK config patched, backup {bak.name}")
     print(f"OK provider {len(ips)} nodes, first {ips[0][0]}:{ips[0][1]}, changed={changed}")
-    patched = ensure_config(cfg, args.provider_name, prov.name)
+    def rollback():
+        if old_prov is None:
+            prov.unlink(missing_ok=True)
+        elif changed:
+            atomic_write(prov, old_prov)
+        if patched:
+            atomic_write(cfg, cfg_text)
+        print("WARN rolled back provider/config files")
     state["pool"] = [f"{i}:{p}" for i, p in ips]
-    state_path.write_text(json.dumps(state), encoding="utf-8")
-    if args.no_api or running != str(cfg):
-        print(f"VERIFY OK (api skipped, running={running or 'unknown'})")
+    if args.no_api or running != str(cfg.resolve()):
+        atomic_write(state_path, json.dumps(state))
+        print(f"LOCAL VERIFY OK; API VERIFY SKIPPED (running={running or 'unknown'})")
+        return
+    if patched:
+        atomic_write(state_path, json.dumps(state))
+        print("WARN config patched; restart OpenClash in LuCI to apply (API reload breaks traffic takeover)")
+        print("LOCAL VERIFY OK; API VERIFY SKIPPED (config patched)")
         return
     try:
-        if patched:
-            print("WARN config patched; restart OpenClash in LuCI to apply (API reload breaks traffic takeover)")
-            return
         if changed:
             st, _ = api("PUT", f"/providers/proxies/{args.provider_name}", secret)
             print(f"OK provider update HTTP {st}")
@@ -365,11 +474,11 @@ def main():
         n = len(json.loads(body).get("proxies", []))
         print(f"VERIFY provider live nodes={n}")
         if n < MIN_OK:
-            fail(f"live provider only {n} nodes")
-    except SystemExit:
-        raise
+            raise RuntimeError(f"live provider only {n} nodes")
     except Exception as e:  # noqa: BLE001
-        fail(f"api: {e}")
+        rollback()
+        fail(f"api: {e} (files rolled back; live state may differ, check LuCI)")
+    atomic_write(state_path, json.dumps(state))
     print("VERIFY OK")
 
 
