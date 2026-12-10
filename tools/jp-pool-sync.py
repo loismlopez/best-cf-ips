@@ -10,6 +10,9 @@
 失败一律保留旧池不动，打印 FAIL 原因，退出码 1。
 """
 import argparse
+import socket
+import ssl
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -91,6 +94,63 @@ def select_pool(cands, offset, cap, alive_map, prev_pool):
     pool = (alive + fresh + retry)[:cap]
     return pool, len(alive)
 
+
+
+def geo_exclude(cands, state):
+    """按候选 IP 注册地排除 HK/CN，ip-api 批量查询 + 状态缓存；查询失败不误杀。"""
+    cache = state.get("geo", {})
+    unknown = [ip for ip, _ in cands if ip not in cache]
+    for i in range(0, len(unknown), 100):
+        batch = unknown[i:i + 100]
+        try:
+            req = urllib.request.Request(
+                "http://ip-api.com/batch?fields=query,countryCode",
+                data=json.dumps(batch).encode(),
+                headers={"Content-Type": "application/json", "User-Agent": "jp-pool-sync"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                for row in json.loads(r.read().decode()):
+                    cache[row["query"]] = row.get("countryCode", "")
+        except Exception as e:  # noqa: BLE001
+            print(f"WARN geo lookup unavailable: {e}")
+            break
+    state["geo"] = cache
+    kept = [(ip, p) for ip, p in cands if cache.get(ip) not in ("HK", "CN")]
+    print(f"OK geo filter HK/CN: {len(cands)} -> {len(kept)}")
+    return kept
+
+
+def trace_loc(ip, port):
+    try:
+        raw = socket.create_connection((ip, port), timeout=5)
+        ctx = ssl._create_unverified_context()
+        with ctx.wrap_socket(raw, server_hostname="www.cloudflare.com") as ss:
+            ss.settimeout(5)
+            ss.sendall(b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n")
+            data = b""
+            while len(data) < 4096:
+                chunk = ss.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        text = data.decode("utf-8", "ignore")
+        loc = re.search(r"^loc=(\w+)", text, re.M)
+        colo = re.search(r"^colo=(\w+)", text, re.M)
+        return loc.group(1) if loc else "", colo.group(1) if colo else ""
+    except Exception:  # noqa: BLE001
+        return "", ""
+
+
+def trace_exclude(pool):
+    """按 CF 落点排除 HK；若九成同落 HK 多半是本地截获失真，整批放行不误杀。"""
+    with ThreadPoolExecutor(max_workers=20) as ex:
+        results = list(ex.map(lambda c: trace_loc(c[0], c[1]), pool))
+    hk = [c for c, (loc, colo) in zip(pool, results) if loc == "HK" or colo == "HKG"]
+    known = sum(1 for loc, colo in results if loc or colo)
+    if hk and len(hk) < max(2, known * 0.9):
+        print(f"OK trace filter HK: drop {len(hk)}")
+        return [c for c in pool if c not in hk]
+    print(f"OK trace filter HK: drop 0 (known {known}/{len(pool)})")
+    return pool
 
 def template_params(cfg_text):
     m = re.search(
@@ -257,16 +317,17 @@ def main():
         except Exception as e:  # noqa: BLE001
             print(f"WARN feedback unavailable: {e}")
     state_path = prov.parent / (prov.stem + "-state.json")
-    prev_pool = []
+    state = {}
     if state_path.exists():
         try:
-            prev_pool = json.loads(state_path.read_text(encoding="utf-8")).get("pool", [])
+            state = json.loads(state_path.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
-            prev_pool = []
-    cands = parse_all(fetch_text(args.url))
+            state = {}
+    prev_pool = state.get("pool", [])
+    cands = geo_exclude(parse_all(fetch_text(args.url)), state)
     if not alive_map and prev_pool and not args.offset:
         by_name = {f"{i}:{p}": (i, p) for i, p in cands}
-        ips = [by_name[n] for n in prev_pool if n in by_name]
+        ips = [by_name[n] for n in prev_pool if n in by_name][:args.cap]
         kept = 0
         if len(ips) < MIN_OK:
             ips, kept = select_pool(cands, args.offset, args.cap, alive_map, prev_pool)
@@ -274,6 +335,7 @@ def main():
             print("OK feedback empty, keep previous pool")
     else:
         ips, kept = select_pool(cands, args.offset, args.cap, alive_map, prev_pool)
+    ips = trace_exclude(ips)
     if len(ips) < MIN_OK:
         fail(f"only {len(ips)} usable IPs (<{MIN_OK}), keep old pool")
     print(f"OK candidates {len(cands)}, alive kept {kept}")
@@ -287,7 +349,8 @@ def main():
         os.replace(tmp, prov)
     print(f"OK provider {len(ips)} nodes, first {ips[0][0]}:{ips[0][1]}, changed={changed}")
     patched = ensure_config(cfg, args.provider_name, prov.name)
-    state_path.write_text(json.dumps({"pool": [f"{i}:{p}" for i, p in ips]}), encoding="utf-8")
+    state["pool"] = [f"{i}:{p}" for i, p in ips]
+    state_path.write_text(json.dumps(state), encoding="utf-8")
     if args.no_api or running != str(cfg):
         print(f"VERIFY OK (api skipped, running={running or 'unknown'})")
         return
