@@ -102,6 +102,43 @@ def ordered_candidates(cands, offset, alive_map, prev_pool):
 
 
 
+
+def fetch_explore(state, core):
+    """探索候选：candidates_all 全量里每小时轮换取 150 个，与核心 JP 候选合并。
+
+    拉不到探索文件不影响核心池。轮换位置存状态文件，约 4 小时扫完一圈。
+    """
+    text = None
+    for base in BASES:
+        try:
+            req = urllib.request.Request(base + "candidates_all.txt",
+                                         headers={"User-Agent": "jp-pool-sync"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                text = r.read().decode("utf-8", "ignore")
+            break
+        except Exception as e:  # noqa: BLE001
+            print(f"WARN explore fetch: {e}")
+    if not text:
+        return []
+    pool = []
+    for m in re.finditer(r"(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})", text):
+        ip, port = m.group(1), int(m.group(2))
+        if port not in STD_PORTS or ip.startswith("104."):
+            continue
+        try:
+            ipaddress.IPv4Address(ip)
+        except ValueError:
+            continue
+        if (ip, port) not in pool and (ip, port) not in core:
+            pool.append((ip, port))
+    if not pool:
+        return []
+    idx = state.get("explore_idx", 0) % len(pool)
+    take = [pool[(idx + i) % len(pool)] for i in range(min(150, len(pool)))]
+    state["explore_idx"] = (idx + 150) % len(pool)
+    print(f"OK explore {len(take)} of {len(pool)} candidates_all (offset {idx})")
+    return take
+
 def parse_ip_list(path):
     """名单文件：每行 IP 或 IP:端口，# 后为注释；返回 [(ip, port|None)] 保序去重。"""
     out, seen = [], set()
@@ -494,7 +531,9 @@ def main():
         except Exception:  # noqa: BLE001
             state = {}
     prev_pool = state.get("pool", [])
-    cands = geo_exclude(parse_all(fetch_text(args.url)), state)
+    core = parse_all(fetch_text(args.url))
+    explore = [] if args.url else fetch_explore(state, core)
+    cands = geo_exclude(core + explore, state)
     fav, cands = apply_ip_lists(
         cands,
         parse_ip_list(prov.parent / (prov.stem + "-blacklist.txt")),
