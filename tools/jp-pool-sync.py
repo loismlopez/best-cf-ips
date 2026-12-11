@@ -138,6 +138,9 @@ def apply_ip_lists(cands, blacklist, favorites):
         cand = (ip, port or 443)
         if not blocked(cand) and cand not in fav:
             fav.append(cand)
+    if len(fav) > 15:
+        print(f"WARN favorites {len(fav)} > 15, only first 15 pinned")
+        fav = fav[:15]
     rest = [c for c in kept if c not in fav]
     print(f"OK ip lists: blacklist {len(cands) - len(kept)} dropped, "
           f"favorites {len(fav)} pinned")
@@ -223,6 +226,38 @@ def trace_rank(ordered, cap):
     print(f"OK trace rank JP {len(jp)} other {len(other)} unknown {len(unknown)} "
           f"drop HK {len(hk)} (known {known}/{len(probe)})")
     return ranked[:cap]
+
+
+def update_stats(state, ips, alive_map):
+    """长期存活统计：每轮记录入池节点是否活、延迟；打印够格收藏的候选。
+
+    够格线：入池 >=50 轮、存活率 >=80%、平均延迟 <800ms。
+    每小时一轮，50 轮约两天；收藏前再看一周更稳。
+    """
+    stats = state.setdefault("stats", {})
+    now = int(time.time())
+    for ip, port in ips:
+        name = f"{ip}:{port}"
+        st = stats.setdefault(name, {"rounds": 0, "alive": 0, "delay_sum": 0,
+                                     "delay_n": 0, "first": now, "last_alive": 0})
+        st["rounds"] += 1
+        if name in alive_map:
+            st["alive"] += 1
+            st["delay_sum"] += alive_map[name]
+            st["delay_n"] += 1
+            st["last_alive"] = now
+    ranked = []
+    for name, st in stats.items():
+        if st["rounds"] >= 50 and st["alive"] / st["rounds"] >= 0.8 and st["delay_n"]:
+            avg = st["delay_sum"] // st["delay_n"]
+            if avg < 800:
+                ranked.append((st["alive"] / st["rounds"], -avg, name, st, avg))
+    ranked.sort(reverse=True)
+    for rate, _neg, name, st, avg in ranked[:15]:
+        print(f"OK longlived {name} alive {st['alive']}/{st['rounds']} "
+              f"({rate:.0%}) avg {avg}ms")
+    if not ranked:
+        print("OK longlived none yet (need rounds>=50, alive>=80%, avg<800ms)")
 
 def template_params(cfg_text):
     m = re.search(
@@ -502,6 +537,7 @@ def main():
         if patched:
             atomic_write(cfg, cfg_text)
         print("WARN rolled back provider/config files")
+    update_stats(state, ips, alive_map)
     state["pool"] = [f"{i}:{p}" for i, p in ips]
     if args.no_api or running != str(cfg.resolve()):
         atomic_write(state_path, json.dumps(state))
