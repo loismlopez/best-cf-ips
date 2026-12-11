@@ -104,39 +104,48 @@ def ordered_candidates(cands, offset, alive_map, prev_pool):
 
 
 def fetch_explore(state, core):
-    """探索候选：candidates_all 全量里每小时轮换取 150 个，与核心 JP 候选合并。
+    """探索候选：candidates_all + countrymerge/zip 的 JP 条目，每小时轮换取 150 个。
 
-    拉不到探索文件不影响核心池。轮换位置存状态文件，约 4 小时扫完一圈。
+    bestcf 导航里的大列表 JP 条目上千，远多于核心 82 个；拉不到不影响核心池。
+    轮换位置存状态文件，约 12 小时扫完一圈。
     """
-    text = None
+    pool = []
+    def add(ip, port):
+        if port not in STD_PORTS or ip.startswith("104."):
+            return
+        try:
+            ipaddress.IPv4Address(ip)
+        except ValueError:
+            return
+        if (ip, port) not in pool and (ip, port) not in core:
+            pool.append((ip, port))
     for base in BASES:
         try:
             req = urllib.request.Request(base + "candidates_all.txt",
                                          headers={"User-Agent": "jp-pool-sync"})
             with urllib.request.urlopen(req, timeout=30) as r:
                 text = r.read().decode("utf-8", "ignore")
+            for m in re.finditer(r"(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})", text):
+                add(m.group(1), int(m.group(2)))
             break
         except Exception as e:  # noqa: BLE001
-            print(f"WARN explore fetch: {e}")
-    if not text:
-        return []
-    pool = []
-    for m in re.finditer(r"(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})", text):
-        ip, port = m.group(1), int(m.group(2))
-        if port not in STD_PORTS or ip.startswith("104."):
-            continue
+            print(f"WARN explore candidates_all: {e}")
+    for url in ("https://countrymerge.pages.dev/all.txt",
+                "https://zip.cm.edu.kg/all.txt"):
         try:
-            ipaddress.IPv4Address(ip)
-        except ValueError:
-            continue
-        if (ip, port) not in pool and (ip, port) not in core:
-            pool.append((ip, port))
+            req = urllib.request.Request(url, headers={"User-Agent": "jp-pool-sync"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                text = r.read().decode("utf-8", "ignore")
+            for m in re.finditer(r"(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})#JP", text):
+                add(m.group(1), int(m.group(2)))
+        except Exception as e:  # noqa: BLE001
+            print(f"WARN explore {url}: {e}")
     if not pool:
         return []
     idx = state.get("explore_idx", 0) % len(pool)
     take = [pool[(idx + i) % len(pool)] for i in range(min(150, len(pool)))]
     state["explore_idx"] = (idx + 150) % len(pool)
-    print(f"OK explore {len(take)} of {len(pool)} candidates_all (offset {idx})")
+    print(f"OK explore {len(take)} of {len(pool)} (offset {idx})")
     return take
 
 def parse_ip_list(path):
