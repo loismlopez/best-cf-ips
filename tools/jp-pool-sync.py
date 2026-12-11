@@ -228,7 +228,7 @@ def trace_rank(ordered, cap):
     return ranked[:cap]
 
 
-def update_stats(state, ips, alive_map):
+def update_stats(state, ips, alive_map, suggest_path=None):
     """长期存活统计：每轮记录入池节点是否活、延迟；打印够格收藏的候选。
 
     够格线：入池 >=50 轮、存活率 >=80%、平均延迟 <800ms。
@@ -256,6 +256,10 @@ def update_stats(state, ips, alive_map):
     for rate, _neg, name, st, avg in ranked[:15]:
         print(f"OK longlived {name} alive {st['alive']}/{st['rounds']} "
               f"({rate:.0%}) avg {avg}ms")
+    if suggest_path is not None:
+        # 候选只写建议文件，手工收藏文件永不覆盖
+        atomic_write(suggest_path, "".join(f"{name.rsplit(':',1)[0]}\n"
+                                           for _r,_n,name,_s,_a in ranked[:15]))
     if not ranked:
         print("OK longlived none yet (need rounds>=50, alive>=80%, avg<800ms)")
 
@@ -537,7 +541,7 @@ def main():
         if patched:
             atomic_write(cfg, cfg_text)
         print("WARN rolled back provider/config files")
-    update_stats(state, ips, alive_map)
+    update_stats(state, ips, alive_map, prov.parent / (prov.stem + "-longlived.txt"))
     state["pool"] = [f"{i}:{p}" for i, p in ips]
     if args.no_api or running != str(cfg.resolve()):
         atomic_write(state_path, json.dumps(state))
