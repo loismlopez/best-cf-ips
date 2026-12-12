@@ -423,8 +423,8 @@ def provider_def_span(lines, provider_name):
 
 def plan_config(text, provider_name, provider_file):
     """纯函数：返回 (新文本, 是否变更)。分别检查 provider 定义/路径/两组引用，缺什么补什么。"""
-    lines = text.replace("www.gstatic.com/generate_204",
-                         "cp.cloudflare.com/generate_204").splitlines()
+    lines = text.replace("cp.cloudflare.com/generate_204",
+                         "www.gstatic.com/generate_204").splitlines()
     old_names = set(re.findall(r"^- name: (\d{1,3}(?:\.\d{1,3}){3}:\d+)\s*$", text, re.M))
     spans = [group_span(lines, "自动选择"), group_span(lines, "节点选择")]
     outside = [l for i, l in enumerate(lines)
@@ -439,7 +439,7 @@ def plan_config(text, provider_name, provider_file):
     if span is None:
         block = [f"  {provider_name}:", "    type: file", f"    path: {want_path}",
                  "    health-check:", "      enable: true",
-                 "      url: http://cp.cloudflare.com/generate_204",
+                 "      url: http://www.gstatic.com/generate_204",
                  "      interval: 300", "      lazy: true"]
         top = next((i for i, l in enumerate(lines)
                     if re.match(r"^proxy-providers:\s*$", l)), None)
