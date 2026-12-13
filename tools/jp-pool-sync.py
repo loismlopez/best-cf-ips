@@ -32,6 +32,8 @@ BASES = [
 STD_PORTS = {443, 8443, 2053, 2083, 2087, 2096, 8080, 8880, 2052, 2082, 2086, 2095}
 CAP = 50
 MIN_OK = 20
+# 面板自定义 Proxy IP 出口：只作出口，不进长期存活收藏建议
+PANEL_EXITS = {"132.243.30.210", "138.2.21.53", "207.148.108.85"}
 API = "http://127.0.0.1:9090"
 
 
@@ -274,39 +276,63 @@ def trace_rank(ordered, cap):
     return ranked[:cap]
 
 
-def update_stats(state, ips, alive_map, suggest_path=None):
-    """长期存活统计：每轮记录入池节点是否活、延迟；打印够格收藏的候选。
+def update_stats(state, prev_pool, alive_map, suggest_path=None):
+    """长期存活统计：按上一轮入池名单记账（反馈描述的是上一轮池子）。
 
-    够格线：入池 >=50 轮、存活率 >=80%、平均延迟 <800ms。
-    每小时一轮，50 轮约两天；收藏前再看一周更稳。
+    够格线：入池 >=50 轮、存活率 >=80%、平均延迟 <800ms、48 小时内活过、
+    同一 /24 只留一个、面板出口不入建议。
+    无反馈（API 不通/B 池旧版不拉反馈）不记账，避免整池误记死亡；
+    距上次记账 <30 分钟不重复记，手动连跑不灌水轮次。
     """
     stats = state.setdefault("stats", {})
     now = int(time.time())
-    for ip, port in ips:
-        name = f"{ip}:{port}"
-        st = stats.setdefault(name, {"rounds": 0, "alive": 0, "delay_sum": 0,
-                                     "delay_n": 0, "first": now, "last_alive": 0})
-        st["rounds"] += 1
-        if name in alive_map:
-            st["alive"] += 1
-            st["delay_sum"] += alive_map[name]
-            st["delay_n"] += 1
-            st["last_alive"] = now
+    if state.get("stats_v") != 2:
+        # v11 以前 B 池不拉反馈、整池误记 rounds 且 alive 恒 0；
+        # 从未活过的条目一并清掉，活过的保留（轮次略偏高，可接受）
+        for name in [n for n, st in stats.items() if not st.get("alive")]:
+            del stats[name]
+        state["stats_v"] = 2
+    if not alive_map:
+        print("OK longlived stats skipped (no feedback this round)")
+    elif now - int(state.get("stats_last", 0)) < 1800:
+        print("OK longlived stats skipped (<30min since last count)")
+    else:
+        state["stats_last"] = now
+        for name in prev_pool:
+            st = stats.setdefault(name, {"rounds": 0, "alive": 0, "delay_sum": 0,
+                                         "delay_n": 0, "first": now, "last_alive": 0})
+            st["rounds"] += 1
+            if name in alive_map:
+                st["alive"] += 1
+                st["delay_sum"] += alive_map[name]
+                st["delay_n"] += 1
+                st["last_alive"] = now
     ranked = []
     for name, st in stats.items():
-        if st["rounds"] >= 50 and st["alive"] / st["rounds"] >= 0.8 and st["delay_n"]:
+        if st["rounds"] >= 50 and st["alive"] / st["rounds"] >= 0.8 and st["delay_n"] \
+                and now - int(st.get("last_alive", 0)) <= 48 * 3600 \
+                and name.rsplit(":", 1)[0] not in PANEL_EXITS:
             avg = st["delay_sum"] // st["delay_n"]
             if avg < 800:
                 ranked.append((st["alive"] / st["rounds"], -avg, name, st, avg))
     ranked.sort(reverse=True)
-    for rate, _neg, name, st, avg in ranked[:15]:
+    picked, seen24 = [], set()
+    for item in ranked:
+        net24 = ".".join(item[2].rsplit(":", 1)[0].split(".")[:3])
+        if net24 in seen24:
+            continue
+        seen24.add(net24)
+        picked.append(item)
+        if len(picked) >= 15:
+            break
+    for rate, _neg, name, st, avg in picked:
         print(f"OK longlived {name} alive {st['alive']}/{st['rounds']} "
               f"({rate:.0%}) avg {avg}ms")
     if suggest_path is not None:
         # 候选只写建议文件，手工收藏文件永不覆盖
         atomic_write(suggest_path, "".join(f"{name.rsplit(':',1)[0]}\n"
-                                           for _r,_n,name,_s,_a in ranked[:15]))
-    if not ranked:
+                                           for _r,_n,name,_s,_a in picked))
+    if not picked:
         print("OK longlived none yet (need rounds>=50, alive>=80%, avg<800ms)")
 
 def template_params(cfg_text):
@@ -522,7 +548,7 @@ def main():
     m = re.search(r"^secret:\s*(\S+)\s*$", cfg_text, re.M)
     secret = m.group(1) if m else ""
     alive_map = {}
-    if not args.no_api and running == str(cfg) and not args.offset:
+    if not args.no_api and running == str(cfg):
         try:
             _, body = api("GET", f"/providers/proxies/{args.provider_name}", secret)
             for px in json.loads(body).get("proxies", []):
@@ -589,7 +615,7 @@ def main():
         if patched:
             atomic_write(cfg, cfg_text)
         print("WARN rolled back provider/config files")
-    update_stats(state, ips, alive_map, prov.parent / (prov.stem + "-longlived.txt"))
+    update_stats(state, prev_pool, alive_map, prov.parent / (prov.stem + "-longlived.txt"))
     state["pool"] = [f"{i}:{p}" for i, p in ips]
     if args.no_api or running != str(cfg.resolve()):
         atomic_write(state_path, json.dumps(state))
