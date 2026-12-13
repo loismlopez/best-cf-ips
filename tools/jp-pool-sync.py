@@ -597,9 +597,9 @@ def main():
     labels = {}
     for ip, port in ips:
         if (ip, port) in fav:
-            labels[(ip, port)] = " ★手工"
+            labels[(ip, port)] = " ★"
         elif ip in auto_ips:
-            labels[(ip, port)] = " ☆自动"
+            labels[(ip, port)] = " ☆"
     content = render_provider(ips, t, labels)
     if content.count("- name:") != len(ips):
         fail("rendered provider node count mismatch, keep old pool")
