@@ -186,9 +186,9 @@ def apply_ip_lists(cands, blacklist, favorites):
         cand = (ip, port or 443)
         if not blocked(cand) and cand not in fav:
             fav.append(cand)
-    if len(fav) > 15:
-        print(f"WARN favorites {len(fav)} > 15, only first 15 pinned")
-        fav = fav[:15]
+    if len(fav) > 30:
+        print(f"WARN favorites {len(fav)} > 30, only first 30 pinned")
+        fav = fav[:30]
     rest = [c for c in kept if c not in fav]
     print(f"OK ip lists: blacklist {len(cands) - len(kept)} dropped, "
           f"favorites {len(fav)} pinned")
@@ -323,7 +323,7 @@ def update_stats(state, prev_pool, alive_map, suggest_path=None):
             continue
         seen24.add(net24)
         picked.append(item)
-        if len(picked) >= 15:
+        if len(picked) >= 30:
             break
     for rate, _neg, name, st, avg in picked:
         print(f"OK longlived {name} alive {st['alive']}/{st['rounds']} "
