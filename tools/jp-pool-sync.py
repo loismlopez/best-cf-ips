@@ -349,11 +349,13 @@ def template_params(cfg_text):
     return dict(zip(keys, m.groups()))
 
 
-def render_provider(ips, t):
+def render_provider(ips, t, labels=None):
+    labels = labels or {}
     lines = ["proxies:"]
     for ip, port in ips:
+        label = labels.get((ip, port), "")
         lines += [
-            f"- name: {ip}:{port}",
+            f"- name: {label}{ip}:{port}",
             "  type: vless",
             f"  server: {ip}",
             f"  port: {port}",
@@ -555,7 +557,7 @@ def main():
                 hist = px.get("history") or []
                 delay = hist[-1].get("delay", 0) if hist else 0
                 if px.get("alive") and delay:
-                    alive_map[px["name"]] = delay
+                    alive_map[px["name"].rsplit(" ", 1)[-1]] = delay
         except Exception as e:  # noqa: BLE001
             print(f"WARN feedback unavailable: {e}")
     state_path = prov.parent / (prov.stem + "-state.json")
@@ -590,7 +592,15 @@ def main():
         fail(f"only {len(ips)} usable IPs (<{MIN_OK}), keep old pool")
     print(f"OK candidates {len(cands)}, alive kept {kept}")
     t = template_params(cfg_text)
-    content = render_provider(ips, t)
+    auto_ips = {ip for ip, _port in parse_ip_list(
+        prov.parent / (prov.stem + "-longlived.txt"))}
+    labels = {}
+    for ip, port in ips:
+        if (ip, port) in fav:
+            labels[(ip, port)] = "★手工 "
+        elif ip in auto_ips:
+            labels[(ip, port)] = "☆自动 "
+    content = render_provider(ips, t, labels)
     if content.count("- name:") != len(ips):
         fail("rendered provider node count mismatch, keep old pool")
     new_cfg, patched = plan_config(cfg_text, args.provider_name, prov.name)
