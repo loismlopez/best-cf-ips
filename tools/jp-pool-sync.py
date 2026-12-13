@@ -355,7 +355,7 @@ def render_provider(ips, t, labels=None):
     for ip, port in ips:
         label = labels.get((ip, port), "")
         lines += [
-            f"- name: {label}{ip}:{port}",
+            f"- name: {ip}:{port}{label}",
             "  type: vless",
             f"  server: {ip}",
             f"  port: {port}",
@@ -557,7 +557,7 @@ def main():
                 hist = px.get("history") or []
                 delay = hist[-1].get("delay", 0) if hist else 0
                 if px.get("alive") and delay:
-                    alive_map[px["name"].rsplit(" ", 1)[-1]] = delay
+                    alive_map[px["name"].split(" ", 1)[0]] = delay
         except Exception as e:  # noqa: BLE001
             print(f"WARN feedback unavailable: {e}")
     state_path = prov.parent / (prov.stem + "-state.json")
@@ -597,9 +597,9 @@ def main():
     labels = {}
     for ip, port in ips:
         if (ip, port) in fav:
-            labels[(ip, port)] = "★手工 "
+            labels[(ip, port)] = " ★手工"
         elif ip in auto_ips:
-            labels[(ip, port)] = "☆自动 "
+            labels[(ip, port)] = " ☆自动"
     content = render_provider(ips, t, labels)
     if content.count("- name:") != len(ips):
         fail("rendered provider node count mismatch, keep old pool")
