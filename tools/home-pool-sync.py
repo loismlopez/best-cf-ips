@@ -123,14 +123,6 @@ HOME_GROUPS = [
      "    proxies:",
      "      - 家宽自动",
      f"    use: [{PROVIDER_NAME}]"],
-    ["  - name: AI自动",
-     "    type: url-test",
-     f"    use: [{PROVIDER_NAME}]",
-     "    url: https://chatgpt.com/",
-     "    interval: 600",
-     "    lazy: true",
-     "    timeout: 10000",
-     "    expected-status: 200-302,401"],
 ]
 
 
