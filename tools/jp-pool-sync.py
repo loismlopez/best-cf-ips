@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import subprocess
 import urllib.request
 from pathlib import Path
 
@@ -42,14 +43,32 @@ def fail(msg):
     sys.exit(1)
 
 
+def http_get(url, timeout=20):
+    """GET text via local SOCKS forwarder first, direct as fallback.
+
+    Router direct egress rides the transparent proxy and times out
+    when the selected node is slow/dead (30s per fetch, stacked);
+    127.0.0.1:1080 is the local authenticated-SOCKS forwarder.
+    """
+    try:
+        out = subprocess.run(
+            ["curl", "-fsSL", "--max-time", str(timeout),
+             "--socks5-hostname", "127.0.0.1:1080", url],
+            capture_output=True, timeout=timeout + 10)
+        if out.returncode == 0 and out.stdout:
+            return out.stdout.decode("utf-8", "ignore")
+        raise RuntimeError(f"curl socks rc={out.returncode}")
+    except Exception:
+        req = urllib.request.Request(url, headers={"User-Agent": "jp-pool-sync"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", "ignore")
+
 def fetch_text(url_override):
     if url_override:
         try:
             if url_override.startswith("file://"):
                 return Path(url_override[7:]).read_text(encoding="utf-8")
-            req = urllib.request.Request(url_override, headers={"User-Agent": "jp-pool-sync"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return r.read().decode("utf-8", "ignore")
+            return http_get(url_override)
         except Exception as e:  # noqa: BLE001
             fail(f"fetch txt: {e}")
     texts = []
@@ -57,9 +76,7 @@ def fetch_text(url_override):
         last = None
         for base in BASES:
             try:
-                req = urllib.request.Request(base + fn, headers={"User-Agent": "jp-pool-sync"})
-                with urllib.request.urlopen(req, timeout=30) as r:
-                    texts.append(r.read().decode("utf-8", "ignore"))
+                texts.append(http_get(base + fn))
                 break
             except Exception as e:  # noqa: BLE001
                 last = e
@@ -123,10 +140,7 @@ def fetch_explore(state, core):
             pool.append((ip, port))
     for base in BASES:
         try:
-            req = urllib.request.Request(base + "candidates_all.txt",
-                                         headers={"User-Agent": "jp-pool-sync"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                text = r.read().decode("utf-8", "ignore")
+            text = http_get(base + "candidates_all.txt")
             for m in re.finditer(r"(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})", text):
                 add(m.group(1), int(m.group(2)))
             break
@@ -135,9 +149,7 @@ def fetch_explore(state, core):
     for url in ("https://countrymerge.pages.dev/all.txt",
                 "https://zip.cm.edu.kg/all.txt"):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "jp-pool-sync"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                text = r.read().decode("utf-8", "ignore")
+            text = http_get(url)
             for m in re.finditer(r"(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})#JP", text):
                 add(m.group(1), int(m.group(2)))
         except Exception as e:  # noqa: BLE001
@@ -205,12 +217,17 @@ def geo_exclude(cands, state):
     for i in range(0, len(unknown), 100):
         batch = unknown[i:i + 100]
         try:
-            req = urllib.request.Request(
-                "http://ip-api.com/batch?fields=query,countryCode",
-                data=json.dumps(batch).encode(),
-                headers={"Content-Type": "application/json", "User-Agent": "jp-pool-sync"})
-            with urllib.request.urlopen(req, timeout=20) as r:
-                for row in json.loads(r.read().decode()):
+            out = subprocess.run(
+                ["curl", "-fsSL", "--max-time", "15",
+                 "--socks5-hostname", "127.0.0.1:1080",
+                 "-H", "Content-Type: application/json",
+                 "--data", json.dumps(batch),
+                 "http://ip-api.com/batch?fields=query,countryCode"],
+                capture_output=True, timeout=25)
+            if out.returncode != 0:
+                raise RuntimeError(f"geo curl rc={out.returncode}")
+            if True:
+                for row in json.loads(out.stdout.decode()):
                     cache[row["query"]] = [row.get("countryCode", ""), now]
         except Exception as e:  # noqa: BLE001
             print(f"WARN geo lookup unavailable: {e}")
@@ -223,10 +240,10 @@ def geo_exclude(cands, state):
 
 def trace_loc(ip, port):
     try:
-        raw = socket.create_connection((ip, port), timeout=5)
+        raw = socket.create_connection((ip, port), timeout=3)
         ctx = ssl.create_default_context()
         with ctx.wrap_socket(raw, server_hostname="www.cloudflare.com") as ss:
-            ss.settimeout(5)
+            ss.settimeout(3)
             ss.sendall(b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n")
             data = b""
             while len(data) < 4096:
@@ -252,8 +269,10 @@ def trace_rank(ordered, cap):
     若九成已知落点同为 HK，多半是本地截获失真，整批按原序放行不误杀。
     层内保持原序（活节点即延迟序），url-test 在 JP 层里选最快，不会选到 HK。
     """
-    probe = list(ordered)
-    with ThreadPoolExecutor(max_workers=20) as ex:
+    # probe only head (alive-first order); tail keeps order as unknown reserve
+    probe = list(ordered[:150])
+    rest = list(ordered[150:])
+    with ThreadPoolExecutor(max_workers=40) as ex:
         results = list(ex.map(lambda c: trace_loc(c[0], c[1]), probe))
     known = sum(1 for loc, colo in results if loc or colo)
     hk = [c for c, (loc, colo) in zip(probe, results) if loc == "HK" or colo == "HKG"]
@@ -270,7 +289,7 @@ def trace_rank(ordered, cap):
             other.append(c)
         else:
             unknown.append(c)
-    ranked = jp + other + unknown
+    ranked = jp + other + unknown + rest
     print(f"OK trace rank JP {len(jp)} other {len(other)} unknown {len(unknown)} "
           f"drop HK {len(hk)} (known {known}/{len(probe)})")
     return ranked[:cap]
@@ -329,9 +348,31 @@ def update_stats(state, prev_pool, alive_map, suggest_path=None):
         print(f"OK longlived {name} alive {st['alive']}/{st['rounds']} "
               f"({rate:.0%}) avg {avg}ms")
     if suggest_path is not None:
-        # 候选只写建议文件，手工收藏文件永不覆盖
         atomic_write(suggest_path, "".join(f"{name.rsplit(':',1)[0]}\n"
                                            for _r,_n,name,_s,_a in picked))
+        # 真自动收藏（2026-12-15 用户裁决）：达标自动追加进收藏文件，
+        # 已有行原样保留不删不改，总数上限 30，黑名单不入
+        fav_path = suggest_path.with_name(
+            suggest_path.name.replace("-longlived.txt", "-favorites.txt"))
+        bl_path = suggest_path.with_name(
+            suggest_path.name.replace("-longlived.txt", "-blacklist.txt"))
+        existing = fav_path.read_text(encoding="utf-8").splitlines() \
+            if fav_path.exists() else []
+        have = {l.strip().split(":")[0] for l in existing if l.strip()}
+        blocked = {ip for ip, _p in parse_ip_list(bl_path)}
+        added = []
+        for _r, _n, name, _s, _a in picked:
+            ip = name.rsplit(":", 1)[0]
+            if ip in have or ip in blocked:
+                continue
+            if len([l for l in existing if l.strip()]) + len(added) >= 30:
+                print("WARN auto-favorite cap 30 reached, skip rest")
+                break
+            added.append(ip)
+        if added:
+            atomic_write(fav_path, "\n".join(
+                [l for l in existing] + added) + "\n")
+            print(f"OK auto-favorite added {len(added)}: {' '.join(added)}")
     if not picked:
         print("OK longlived none yet (need rounds>=50, alive>=80%, avg<800ms)")
 
@@ -517,7 +558,7 @@ def api(method, path, secret, body=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="/etc/openclash/cmchrobert_cfapex14.yaml")
+    ap.add_argument("--config", default="")  # empty = auto-detect running config
     ap.add_argument("--provider", default="/etc/openclash/proxy_provider/jp-pool.yaml")
     ap.add_argument("--url", default="")
     ap.add_argument("--offset", type=int, default=0)
@@ -529,15 +570,13 @@ def main():
         fail("offset must be >= 0")
     if not MIN_OK <= args.cap <= 100:
         fail(f"cap must be {MIN_OK}..100")
-    cfg, prov = Path(args.config), Path(args.provider)
+    prov = Path(args.provider)
+    cfg = Path(args.config) if args.config else None
     lock_fh = open(f"/tmp/jp-pool-sync-{args.provider_name}.lock", "w")
     try:
         fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         fail("another jp-pool-sync instance is running")
-    if not cfg.exists():
-        fail(f"config not found: {cfg}")
-    cfg_text = cfg.read_text(encoding="utf-8")
     running = ""
     for proc in Path("/proc").glob("[0-9]*/cmdline"):
         try:
@@ -554,6 +593,15 @@ def main():
                 break
         if running:
             break
+    if cfg is None:
+        # auto: follow whichever config the core is actually running,
+        # so alive feedback keeps flowing across config switches
+        cfg = Path(running) if running else Path(
+            "/etc/openclash/cmchrobert_cfapex14.yaml")
+        print(f"OK auto config {cfg.name}")
+    if not cfg.exists():
+        fail(f"config not found: {cfg}")
+    cfg_text = cfg.read_text(encoding="utf-8")
     m = re.search(r"^secret:\s*(\S+)\s*$", cfg_text, re.M)
     secret = m.group(1) if m else ""
     alive_map = {}
@@ -564,7 +612,7 @@ def main():
                 hist = px.get("history") or []
                 delay = hist[-1].get("delay", 0) if hist else 0
                 if px.get("alive") and delay:
-                    alive_map[px["name"].lstrip("★☆")] = delay
+                    alive_map[re.sub(r"^[^0-9]+", "", px["name"])] = delay
         except Exception as e:  # noqa: BLE001
             print(f"WARN feedback unavailable: {e}")
     state_path = prov.parent / (prov.stem + "-state.json")
