@@ -355,7 +355,7 @@ def render_provider(ips, t, labels=None):
     for ip, port in ips:
         label = labels.get((ip, port), "")
         lines += [
-            f"- name: {label}{ip}:{port}",
+            f"- name: 🇯🇵{label}{ip}:{port}",
             "  type: vless",
             f"  server: {ip}",
             f"  port: {port}",
@@ -408,6 +408,11 @@ def patch_group(lines, name, keep_auto, provider_name):
     s, e = group_span(lines, name)
     block = lines[s:e]
     if provider_name in group_use_entries(block):
+        if keep_auto and any("家宽选择" in x for x in lines) and not any("家宽选择" in x for x in block):
+            for i,l in enumerate(block):
+                if l.strip() == "- 自动选择":
+                    block2 = block[:i+1] + ["  - 家宽选择"] + block[i+1:]
+                    return lines[:s] + block2 + lines[e:], True
         return lines, False
     out, i, inserted = [], 0, False
     while i < len(block):
@@ -417,6 +422,8 @@ def patch_group(lines, name, keep_auto, provider_name):
                 i += 1
             if keep_auto:
                 out += ["  proxies:", "  - 自动选择"]
+                if any("家宽选择" in x for x in lines):
+                    out.append("  - 家宽选择")
             out += ["  use:", f"  - {provider_name}"]
             inserted = True
             continue
