@@ -143,10 +143,21 @@ def patch_config(text):
     gtop = next((i for i, l in enumerate(lines) if re.match(r"^proxy-groups:\s*$", l)), None)
     if gtop is None:
         fail("target has no proxy-groups section")
+    # match existing group entry indentation (generated YAML uses col 0,
+    # subscription YAML uses 2 spaces; mixing indents in one sequence is invalid)
+    indent = "  "
+    for l in lines[gtop + 1:]:
+        m = re.match(r"^(\s*)-\s+name:", l)
+        if m:
+            indent = m.group(1)
+            break
+        if re.match(r"^[A-Za-z][\w-]*:", l):
+            break
     for block in reversed(HOME_GROUPS):
         name = block[0].split("name:", 1)[1].strip()
         if group_span(lines, name) is None:
-            lines = lines[:gtop + 1] + block + lines[gtop + 1:]
+            adj = [indent + l[2:] if l.startswith("  ") else l for l in block]
+            lines = lines[:gtop + 1] + adj + lines[gtop + 1:]
             changed = True
     # ensure 节点选择 contains 家宽选择
     span = group_span(lines, "节点选择")
