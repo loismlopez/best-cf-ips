@@ -124,7 +124,7 @@ python3 scan.py --input candidates_all.txt --speed-test 20 --sort speed
 
 ## 路由器优选池 + 家宽出口（tools/）
 
-`tools/jp-pool-sync.py` 把本仓优选 IP 同步成 OpenClash/Mihomo 的 jp-pool provider（收藏、黑名单、活反馈轮换、探索扩源）；`tools/home-pool-sync.py` 把本地 CFAPEX-Home 订阅 YAML 里的家宽/学术节点抽成本地 home-pool provider，并给任意 OpenClash YAML 配置补家宽选择/家宽自动/AI自动组。两者挂 OpenClash 自定义覆写后，切任何 YAML 订阅都带优选池与家宽出口。设计与审计见 `docs/home-exit-integration.md`。
+`tools/jp-pool-sync.py` 把本仓优选 IP 同步成 OpenClash/Mihomo 的 jp-pool provider（收藏、黑名单、活反馈轮换、探索扩源）；`tools/home-pool-sync.py` 把本地 CFAPEX-Home 订阅 YAML 里的家宽/学术节点抽成本地 home-pool provider，并给任意 OpenClash YAML 配置补家宽自动/家宽选择组（AI选择归 ai-route）。两者挂 OpenClash 自定义覆写后，切任何 YAML 订阅都带优选池与家宽出口。设计与审计见 `docs/home-exit-integration.md`。
 
 秘密边界：脚本无秘密可公开；订阅地址、签名 path、UUID、家宽节点只在路由器本地文件间移动，永不进仓、永不打印。
 
@@ -134,9 +134,9 @@ python3 scan.py --input candidates_all.txt --speed-test 20 --sort speed
 cp tools/jp-pool-sync.py tools/home-pool-sync.py /etc/openclash/
 chmod +x /etc/openclash/jp-pool-sync.py /etc/openclash/home-pool-sync.py
 python3 /etc/openclash/home-pool-sync.py
-# cron: 主池每小时 17 分、家宽每 2 小时 23 分刷新
+# cron: 主池每小时 17 分；家宽源订阅每小时 :10/:40 更新后抽取（pipeline 30 分钟刷池、每国上限 40，家宽自动 180 秒测速）
 echo '17 * * * * python3 /etc/openclash/jp-pool-sync.py --cap 50 >>/tmp/jp-pool-sync.log 2>&1' >> /etc/crontabs/root
-echo '23 */2 * * * python3 /etc/openclash/home-pool-sync.py >>/tmp/home-pool-sync.log 2>&1' >> /etc/crontabs/root
+echo '10,40 * * * * python3 /etc/openclash/openclash-sub-update.py --apply --only <家宽源订阅名> >>/tmp/home-refresh.log 2>&1 && python3 /etc/openclash/home-pool-sync.py --source /etc/openclash/config/<家宽源订阅名>.yaml >>/tmp/home-refresh.log 2>&1' >> /etc/crontabs/root
 # 覆写挂载：在 openclash_custom_overwrite.sh 的 exit 0 前加三行
 # python3 /etc/openclash/jp-pool-sync.py --config "$CONFIG_FILE" --cap 50 --no-api >>/tmp/jp-pool-sync.log 2>&1
 # python3 /etc/openclash/home-pool-sync.py --patch-only --config "$CONFIG_FILE" >>/tmp/home-pool-sync.log 2>&1

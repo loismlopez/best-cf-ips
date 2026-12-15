@@ -18,7 +18,7 @@
 - jp-pool-sync v19（27,330 字節，sha256 `182ca5044700e298341f528895be6d72b31ae8340463a66f681663864fe75851`，遠端 main `1135ad1`）：拉 top100-jp + top50-jp-speed，探索 countrymerge/zip 合併 JP 約 2,300、300/小時輪換，HK/CN 註冊地排除、trace JP 優先、收藏 ★/自動 ☆、黑名單、longlived 建議、事務提交與 API 失敗回滾、單實例鎖。
 - 配置補丁現行邏輯（`plan_config`）：只補「自動選擇」「節點選擇」兩組為 `use: <provider>`，補 file 型 proxy-providers 段；模板克隆配置內第一個 VLESS 節點，UUID 只在路由器本地讀。
 - 覆寫掛載：`/etc/openclash/custom/openclash_custom_overwrite.sh` 在配置生成後、核心啟動前跑 `jp-pool-sync.py --config "$CONFIG_FILE" --cap 50 --no-api`。cron 主池每小時 17 分 cap 50；B 池 cron `18 2,8,14,20`、offset 50、只更新文件池。
-- CFAPEX-Home：Worker app-6f1 / app.tamagawa.eu.org，家寬鏈路已真機驗證（HTTPS 出口志願者家寬、學術 NAT 分開標註），池子 GitHub pipeline 每 2 小時刷新，訂閱 path 帶簽名 26 小時過期，家寬自動 url-test 600 秒、超時 10 秒，AI 分流走家寬（ai-route.py 掛覆寫）。
+- CFAPEX-Home：Worker app-6f1 / app.tamagawa.eu.org，家寬鏈路已真機驗證（HTTPS 出口志願者家寬、學術 NAT 分開標註），池子 GitHub pipeline 每 30 分鐘刷新、每國上限 40（2026-12-15 由 2 小時/20 改，KV 每輪只寫 2 次，96 次/天，遠低於免費 1000 次/天），訂閱 path 帶簽名 26 小時過期，家寬自動 url-test 180 秒（2026-12-15 由 600 改，死節點 3 分鐘內淘汰）、超時 10 秒，AI 分流走家寬（ai-route.py 掛覆寫）。
 
 ## 3. 設計
 
@@ -37,8 +37,8 @@ best-cf-ips 是公開倉。進倉的只有無秘密腳本與文檔：
 - 輸入：本地配置中的 app-6f1 訂閱 YAML 地址（經本機 SOCKS 代理下載，直連國外站會超時，沿用 openclash-sub-update.py 的代理下載法）。
 - 處理：解析訂閱 YAML，抽 JP-學術、JP-家寬、US-家寬節點（按名稱標註分類），保留國旗與學術/家寬標註；節點數異常（為 0 或驟降）判失敗。
 - 輸出：原子寫 `/etc/openclash/proxy_provider/home-pool.yaml`；失敗保留舊池、非零退出、寫日誌，絕不清空。
-- 配置補丁：給目標 YAML 補 home-pool provider 定義、新建「家寬選擇」（select，首項家寬自動）與「AI自動」（url-test，600 秒、超時 10 秒、健康檢查 chatgpt expected-status 排除 403）兩組，掛進「節點選擇」；已有同名組則更新 use，不重複建。
-- 刷新：cron 每 2 小時跟 pipeline 節奏拉新訂閱，簽名 path 26 小時過期在刷新窗口內自動續上；覆寫掛載時只補配置、不拉訂閱（避免啟動慢），provider 文件由 cron 維護。
+- 配置補丁：給目標 YAML 補 home-pool provider 定義、新建「家寬自動」（url-test，180 秒、超時 10 秒、健康檢查 chatgpt expected-status 排除 403）與「家寬選擇」（select，首項家寬自動）兩組；AI選擇/AI自動歸 ai-route.py，home-pool 不建 AI 組（否則 ai-route 誤判已存在跳過 AI 規則，2026-12-15 實證），掛進「節點選擇」；已有同名組則更新 use，不重複建。
+- 刷新：路由器 cron 每小時 :10/:40 只更新家寬源訂閱一份（校驗通過才替換）並緊接 home-pool-sync 抽取，失敗保留舊 provider；跟 pipeline 30 分鐘節奏對齊，簽名 path 26 小時過期在刷新窗口內自動續上；覆寫掛載時只補配置、不拉訂閱（避免啟動慢），provider 文件由 cron 維護。
 
 ### 3.3 jp-pool 全配置覆蓋
 
@@ -68,7 +68,7 @@ best-cf-ips 是公開倉。進倉的只有無秘密腳本與文檔：
 | 訂閱 YAML 結構漂移 | 解析失敗保留舊池 + 日誌；節點數門檻守門，不寫空池 |
 | 路由器腳本與倉內分叉 | 整合第一步先把路由器現行 jp-pool-sync（含國旗前綴、保留家寬選擇修法）回讀入倉，再在其上擴；VM 影子 v19 已落後路由器，不得以影子為準 |
 | API 重載配置斷接管 | 沿用鐵律：配置補丁後只提示 LuCI 重啟，provider 更新走 PUT /providers，不 API 重載配置 |
-| 家寬健康檢查打爆志願者 | AI自動 600 秒、lazy，沿用現行參數，不加密 |
+| 家寬健康檢查打爆志願者 | 家寬自動 180 秒、lazy、超時 10 秒；志願者節點失效快，180 秒是淘汰速度與負擔的平衡 |
 
 ### 4.3 未驗證項（實施時逐項真機驗）
 
