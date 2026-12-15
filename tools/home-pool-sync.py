@@ -95,7 +95,7 @@ def provider_def(lines):
         "    health-check:",
         "      enable: true",
         "      url: http://www.gstatic.com/generate_204",
-        "      interval: 600",
+        "      interval: 180",
         "      lazy: true",
     ]
     if top is None:
@@ -114,7 +114,7 @@ HOME_GROUPS = [
      "    type: url-test",
      f"    use: [{PROVIDER_NAME}]",
      "    url: https://chatgpt.com/",
-     "    interval: 600",
+     "    interval: 180",
      "    lazy: true",
      "    timeout: 10000",
      "    expected-status: 200-302,401"],
