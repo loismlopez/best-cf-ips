@@ -298,7 +298,7 @@ def trace_rank(ordered, cap):
 def update_stats(state, prev_pool, alive_map, suggest_path=None):
     """长期存活统计：按上一轮入池名单记账（反馈描述的是上一轮池子）。
 
-    够格线：入池 >=50 轮、存活率 >=80%、平均延迟 <800ms、48 小时内活过、
+    够格线：入池 >=50 轮、存活率 >=80%、平均延迟 <1500ms、48 小时内活过、
     同一 /24 只留一个、面板出口不入建议。
     无反馈（API 不通/B 池旧版不拉反馈）不记账，避免整池误记死亡；
     距上次记账 <30 分钟不重复记，手动连跑不灌水轮次。
@@ -332,7 +332,7 @@ def update_stats(state, prev_pool, alive_map, suggest_path=None):
                 and now - int(st.get("last_alive", 0)) <= 48 * 3600 \
                 and name.rsplit(":", 1)[0] not in PANEL_EXITS:
             avg = st["delay_sum"] // st["delay_n"]
-            if avg < 800:
+            if avg < 1500:
                 ranked.append((st["alive"] / st["rounds"], -avg, name, st, avg))
     ranked.sort(reverse=True)
     picked, seen24 = [], set()
@@ -374,7 +374,7 @@ def update_stats(state, prev_pool, alive_map, suggest_path=None):
                 [l for l in existing] + added) + "\n")
             print(f"OK auto-favorite added {len(added)}: {' '.join(added)}")
     if not picked:
-        print("OK longlived none yet (need rounds>=50, alive>=80%, avg<800ms)")
+        print("OK longlived none yet (need rounds>=50, alive>=80%, avg<1500ms)")
 
 def template_params(cfg_text):
     m = re.search(
@@ -565,6 +565,8 @@ def main():
     ap.add_argument("--cap", type=int, default=CAP)
     ap.add_argument("--provider-name", default="jp-pool")
     ap.add_argument("--no-api", action="store_true")
+    ap.add_argument("--patch-only", action="store_true",
+                    help="only patch provider definition/group use into config, no fetch")
     args = ap.parse_args()
     if args.offset < 0:
         fail("offset must be >= 0")
@@ -602,6 +604,19 @@ def main():
     if not cfg.exists():
         fail(f"config not found: {cfg}")
     cfg_text = cfg.read_text(encoding="utf-8")
+    if args.patch_only:
+        # Boot-safe: guarantee the generated config references the existing
+        # provider file even when the full sync's fetch fails (WAN/proxy not
+        # ready yet during OpenClash overwrite). No network, no API.
+        new_cfg, patched = plan_config(cfg_text, args.provider_name, prov.name)
+        if patched:
+            bak = cfg.with_suffix(cfg.suffix + ".bak-jppool")
+            if not bak.exists():
+                bak.write_text(cfg_text, encoding="utf-8")
+            atomic_write(cfg, new_cfg)
+        print(f"OK patch-only {args.provider_name} patched={patched}")
+        print("VERIFY OK")
+        return
     m = re.search(r"^secret:\s*(\S+)\s*$", cfg_text, re.M)
     secret = m.group(1) if m else ""
     alive_map = {}
