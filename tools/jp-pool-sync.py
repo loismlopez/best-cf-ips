@@ -198,9 +198,9 @@ def apply_ip_lists(cands, blacklist, favorites):
         cand = (ip, port or 443)
         if not blocked(cand) and cand not in fav:
             fav.append(cand)
-    if len(fav) > 30:
-        print(f"WARN favorites {len(fav)} > 30, only first 30 pinned")
-        fav = fav[:30]
+    if len(fav) > 60:
+        print(f"WARN favorites {len(fav)} > 60, only first 60 pinned")
+        fav = fav[:60]
     rest = [c for c in kept if c not in fav]
     print(f"OK ip lists: blacklist {len(cands) - len(kept)} dropped, "
           f"favorites {len(fav)} pinned")
@@ -342,7 +342,7 @@ def update_stats(state, prev_pool, alive_map, suggest_path=None):
             continue
         seen24.add(net24)
         picked.append(item)
-        if len(picked) >= 30:
+        if len(picked) >= 60:
             break
     for rate, _neg, name, st, avg in picked:
         print(f"OK longlived {name} alive {st['alive']}/{st['rounds']} "
@@ -351,7 +351,7 @@ def update_stats(state, prev_pool, alive_map, suggest_path=None):
         atomic_write(suggest_path, "".join(f"{name.rsplit(':',1)[0]}\n"
                                            for _r,_n,name,_s,_a in picked))
         # 真自动收藏（2026-12-15 用户裁决）：达标自动追加进收藏文件，
-        # 已有行原样保留不删不改，总数上限 30，黑名单不入
+        # 已有行原样保留不删不改，总数上限 60，黑名单不入
         fav_path = suggest_path.with_name(
             suggest_path.name.replace("-longlived.txt", "-favorites.txt"))
         bl_path = suggest_path.with_name(
@@ -365,8 +365,8 @@ def update_stats(state, prev_pool, alive_map, suggest_path=None):
             ip = name.rsplit(":", 1)[0]
             if ip in have or ip in blocked:
                 continue
-            if len([l for l in existing if l.strip()]) + len(added) >= 30:
-                print("WARN auto-favorite cap 30 reached, skip rest")
+            if len([l for l in existing if l.strip()]) + len(added) >= 60:
+                print("WARN auto-favorite cap 60 reached, skip rest")
                 break
             added.append(ip)
         if added:
