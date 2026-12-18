@@ -34,3 +34,5 @@ https://bestcf.pages.dev/vvhan/ipv4.txt
 https://bestcf.pages.dev/wetest/ipv4.txt
 https://bestcf.pages.dev/xinyitang3/ipv4.txt
 https://bestcf.pages.dev/yutian/all.txt
+# 域名库 6.8 万（collect 每轮轮换抽样 2000 解析入池，约 8.5 天覆盖全库）
+https://bestcf.pages.dev/domain/Domain-Checked.txt

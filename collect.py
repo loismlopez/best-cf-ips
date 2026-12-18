@@ -14,13 +14,19 @@
 同一 IP 不同端口算两条（CF 优选里 443 和 8443 是不同入口）。
 """
 import argparse
+import concurrent.futures
+import json
+import time
 import re
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 # 行内 IP 后可选 :port，例如 1.2.3.4:8443#xxx
 IP_PORT_RE = re.compile(r"\b((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?")
+# 行首域名后可选 :port，例如 store.ubi.com:443#企业域名（bestcf domain/all.txt）
+DOMAIN_PORT_RE = re.compile(r"^([a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)+)(?::(\d{1,5}))?(?=[#\s]|$)")
 
 
 def valid_ip(s: str) -> bool:
@@ -70,6 +76,71 @@ def extract_region(text: str, tag: str) -> set[tuple[str, int]]:
     return out
 
 
+def extract_domains(text: str) -> set[tuple[str, int]]:
+    """提行首域名:port（精选优选域名，如 bestcf domain/all.txt）。
+    域名只作候选来源：解析成 IP 入池再实测，不直接当入口。"""
+    out: set[tuple[str, int]] = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = DOMAIN_PORT_RE.match(line)
+        if not m:
+            continue
+        domain, port = m.group(1).lower(), m.group(2)
+        if IP_RE.fullmatch(domain):
+            continue
+        p = int(port) if port else 443
+        if 1 <= p <= 65535:
+            out.add((domain, p))
+    return out
+
+
+def resolve_domain(domain: str, timeout: int = 10) -> list[str]:
+    """DoH 解析 A 记录。失败返回空，不杀整批。"""
+    url = "https://cloudflare-dns.com/dns-query?" + urllib.parse.urlencode(
+        {"name": domain, "type": "A"})
+    req = urllib.request.Request(
+        url, headers={"accept": "application/dns-json", "User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.load(r)
+    except Exception:  # noqa: BLE001 - 单域名失败不杀整批
+        return []
+    return [a["data"] for a in data.get("Answer", [])
+            if a.get("type") == 1 and valid_ip(a.get("data", ""))]
+
+
+MAX_DOMAINS_PER_SOURCE = 2000
+
+
+def rotate_sample(domains: set[tuple[str, int]]) -> set[tuple[str, int]]:
+    """大域名庫（如 bestcf Domain-Checked 6.8 万）每轮轮换抽样：
+    按 UTC 6 小时槽偏移，约 34 轮（8.5 天）覆盖全库。"""
+    if len(domains) <= MAX_DOMAINS_PER_SOURCE:
+        return domains
+    ordered = sorted(domains)
+    slot = int(time.time()) // (6 * 3600)
+    start = (slot * MAX_DOMAINS_PER_SOURCE) % len(ordered)
+    picked = [ordered[(start + i) % len(ordered)]
+              for i in range(MAX_DOMAINS_PER_SOURCE)]
+    print(f"domain rotate sample: {len(picked)}/{len(ordered)} offset={start}")
+    return set(picked)
+
+
+def resolve_domains(domains: set[tuple[str, int]]) -> set[tuple[str, int]]:
+    out: set[tuple[str, int]] = set()
+    if not domains:
+        return out
+    with concurrent.futures.ThreadPoolExecutor(max_workers=50) as ex:
+        futs = {ex.submit(resolve_domain, d): (d, p) for d, p in domains}
+        for fut in concurrent.futures.as_completed(futs):
+            _domain, port = futs[fut]
+            for ip in fut.result():
+                out.add((ip, port))
+    return out
+
+
 def fetch(url: str, timeout: int = 20) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -85,6 +156,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     all_ips: set[tuple[str, int]] = set()
+    domains: set[tuple[str, int]] = set()
     jp_ips: set[tuple[str, int]] = set()
     us_ips: set[tuple[str, int]] = set()
     sg_ips: set[tuple[str, int]] = set()
@@ -98,11 +170,21 @@ def main() -> None:
         except Exception as e:  # noqa: BLE001 - 单源失败不杀整批
             print(f"FAIL {url}: {e}")
             continue
-        print(f"OK {url}: {len(got)}")
+        dom = rotate_sample(extract_domains(text))
+        print(f"OK {url}: {len(got)}" + (f" +{len(dom)} domains" if dom else ""))
         all_ips |= got
+        domains |= dom
         jp_ips |= extract_region(text, "JP")
         us_ips |= extract_region(text, "US")
         sg_ips |= extract_region(text, "SG")
+
+    domain_ips: set[tuple[str, int]] = set()
+    if domains:
+        resolved = resolve_domains(domains)
+        # 只标域名独有来源的 IP；IP 源也有的不标（来源不止域名）
+        domain_ips = resolved - all_ips
+        print(f"domains: {len(domains)} -> {len(resolved)} ips ({len(domain_ips)} new, marked #域名)")
+        all_ips |= resolved
 
     no104 = {(ip, p) for ip, p in all_ips if not ip.startswith("104.")}
     only104 = {(ip, p) for ip, p in all_ips if ip.startswith("104.")}
@@ -115,7 +197,9 @@ def main() -> None:
         ("candidates_sg.txt", sg_ips),
     ]:
         p = out_dir / name
-        p.write_text("".join(f"{ip}:{port}\n" for ip, port in sorted(s)), encoding="utf-8")
+        p.write_text("".join(
+            f"{ip}:{port}#域名\n" if (ip, port) in domain_ips else f"{ip}:{port}\n"
+            for ip, port in sorted(s)), encoding="utf-8")
         print(f"{name}: {len(s)}")
     print(f"total unique (ip,port): {len(all_ips)}  no104={len(no104)} only104={len(only104)} jp={len(jp_ips)} us={len(us_ips)} sg={len(sg_ips)}")
 

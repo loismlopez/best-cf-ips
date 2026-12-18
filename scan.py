@@ -165,12 +165,18 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     cands: list[tuple[str, int]] = []
+    domain_cands: set[tuple[str, int]] = set()
     for line in Path(args.input).read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        ip, _, port = line.partition(":")
-        cands.append((ip, int(port) if port else 443))
+        is_domain = line.endswith("#域名")
+        core = line.removesuffix("#域名")
+        ip, _, port = core.partition(":")
+        cand = (ip, int(port) if port else 443)
+        cands.append(cand)
+        if is_domain:
+            domain_cands.add(cand)
     cands = sorted(set(cands))
     print(f"candidates: {len(cands)} from {args.input}")
 
@@ -203,10 +209,11 @@ def main() -> None:
     stamp = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
     with open(out_dir / args.result_file, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["ip", "port", "loss", "avg_ms", "speed_mbps", "colo", "country"])
+        w.writerow(["ip", "port", "loss", "avg_ms", "speed_mbps", "colo", "country", "source"])
         for r in rows:
             w.writerow([r["ip"], r["port"], f"{r['loss']:.2f}", f"{r['avg_ms']:.2f}",
-                        f"{r['speed']:.2f}", r["colo"], r["country"]])
+                        f"{r['speed']:.2f}", r["colo"], r["country"],
+                        "域名" if (r["ip"], r["port"]) in domain_cands else "ip"])
     # top 文件只收国家码已确认的：trace 失败的 N/A 不进优选，只留在 result.csv 里备查。
     # 否则 edgetunnel/CFPilot 会拿到 `#N/A` 这种没法按国家分组的节点。
     ranked = [r for r in rows if r["country"] != "N/A"]
@@ -220,7 +227,8 @@ def main() -> None:
         for r in take:
             cc = args.label_country or r["country"]
             flag = FLAGS.get(cc, "")
-            lines.append(f"{r['ip']}:{r['port']}#{cc} {flag}".rstrip())
+            mark = " 域名" if (r["ip"], r["port"]) in domain_cands else ""
+            lines.append(f"{r['ip']}:{r['port']}#{cc} {flag}{mark}".rstrip())
             lines.append("")
         suffix = f"-{args.out_suffix}" if args.out_suffix else ""
         (out_dir / f"best-cf-ip-scanned-top{n}{suffix}.txt").write_text(
