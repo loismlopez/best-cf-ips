@@ -1,6 +1,6 @@
-# 50 best cf ips scanned at 2026-12-20 00:55 (JP, source order diversified)
+# 50 best cf ips scanned at 2026-12-20 05:09 (JP, source order diversified)
 
-108.162.198.2:443#JP 🇯🇵
+108.162.198.16:443#JP 🇯🇵
 
 45.192.243.73:443#JP 🇯🇵
 
@@ -16,7 +16,7 @@
 
 202.144.194.170:443#JP 🇯🇵
 
-108.162.198.5:443#JP 🇯🇵
+108.162.198.18:443#JP 🇯🇵
 
 103.141.183.85:443#JP 🇯🇵
 

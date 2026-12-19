@@ -1,4 +1,4 @@
-# 50 best cf ips scanned at 2026-12-20 00:55 (US, source order diversified)
+# 50 best cf ips scanned at 2026-12-20 05:09 (US, source order diversified)
 
 192.69.89.199:443#US 🇺🇸
 
