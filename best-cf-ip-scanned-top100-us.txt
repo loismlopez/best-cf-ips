@@ -1,6 +1,4 @@
-# 52 best cf ips scanned at 2026-12-19 12:54 (US, source order diversified)
-
-103.31.4.5:443#US 🇺🇸
+# 51 best cf ips scanned at 2026-12-19 19:51 (US, source order diversified)
 
 216.167.118.237:443#US 🇺🇸
 
