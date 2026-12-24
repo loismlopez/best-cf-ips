@@ -1,10 +1,8 @@
 ip,port,source,note
-103.31.4.1,443,gslege/US,
 192.220.64.171,443,tiancheng/us,
 129.158.198.241,2053,s5gy/us,
 185.65.151.81,443,tiancheng2/us,
 179.255.145.42,8443,tiancheng3/us,
-103.31.4.4,443,gslege/US,
 178.253.252.8,443,tiancheng/us,
 129.80.111.1,8443,s5gy/us,
 188.255.157.177,443,tiancheng2/us,
@@ -49,7 +47,5 @@ ip,port,source,note
 136.0.39.100,443,s5gy/us,
 108.165.189.78,443,s5gy/us,
 143.110.234.232,443,s5gy/us,
-103.31.4.5,443,gslege/US,
-103.31.4.2,443,gslege/US,
 188.255.156.143,443,tiancheng2/us,
 188.255.156.218,443,tiancheng2/us,
