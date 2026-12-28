@@ -186,7 +186,7 @@ def main() -> None:
         print(f"domains: {len(domains)} -> {len(resolved)} ips ({len(domain_ips)} new, marked #域名)")
         all_ips |= resolved
 
-    no104 = {(ip, p) for ip, p in all_ips if not ip.startswith("104.")}
+    no104 = {(ip, p) for ip, p in all_ips if not ip.startswith("104.") and not ip.startswith("108.162.198.")}
     only104 = {(ip, p) for ip, p in all_ips if ip.startswith("104.")}
     for name, s in [
         ("candidates_all.txt", all_ips),

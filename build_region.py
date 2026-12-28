@@ -62,6 +62,8 @@ def ordered_ips(text: str, skip_header: bool = False) -> list[tuple[str, int, st
                 continue
             if ip.startswith("104."):
                 continue
+            if ip.startswith("108.162.198."):  # 整段死 IP，路由器 100+ 輪 alive=0
+                continue
             p = int(port) if port else 443
             if p not in (443, 8443, 2053, 2083, 2087, 2096, 8080, 8880, 2052, 2082, 2086, 2095):
                 continue
@@ -85,15 +87,15 @@ def diversify(ordered):
         for g in groups.values():
             if g:
                 mixed.append(g.pop(0))
-    head, tail, per24 = [], [], {}
+    head, per24 = [], {}
     for item in mixed:
         p24 = ".".join(item[0].split(".")[:3])
         if per24.get(p24, 0) < 2:
             per24[p24] = per24.get(p24, 0) + 1
             head.append(item)
-        else:
-            tail.append(item)
-    return head + tail
+        # 超限直接丢弃不再后置：后置会在总数不足时回填 top100，
+        # 整段死 IP 正是这样占了 20/100（2026-12-28）。
+    return head
 
 def main() -> None:
     ap = argparse.ArgumentParser()
