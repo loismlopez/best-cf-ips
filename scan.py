@@ -204,7 +204,10 @@ def main() -> None:
         for r, s in zip(top, speeds):
             r["speed"] = round(s, 2)
         if args.sort == "speed":
-            rows = sorted(rows, key=lambda r: (-r["speed"], r["avg_ms"]))
+            # 只保留实际测速过的节点：未测速 speed=0 混排会让
+            # top100/200/400 冒充下载速度排名（实为延迟序）。
+            rows = sorted((r for r in rows if r["speed"] > 0),
+                          key=lambda r: (-r["speed"], r["avg_ms"]))
 
     stamp = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
     with open(out_dir / args.result_file, "w", newline="", encoding="utf-8") as f:
