@@ -29,6 +29,12 @@ IP_PORT_RE = re.compile(r"\b((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?")
 DOMAIN_PORT_RE = re.compile(r"^([a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)+)(?::(\d{1,5}))?(?=[#\s]|$)")
 
 
+STD_PORTS = {443, 8443, 2053, 2083, 2087, 2096, 8080, 8880, 2052, 2082, 2086, 2095}
+EXCLUDE_PREFIXES = ("108.162.198.",)  # 整段死 IP，路由器 100+ 輪 alive=0
+
+def excluded(ip: str) -> bool:
+    return ip.startswith(EXCLUDE_PREFIXES)
+
 def valid_ip(s: str) -> bool:
     try:
         return all(0 <= int(o) <= 255 for o in s.split("."))
@@ -47,7 +53,7 @@ def extract(text: str) -> set[tuple[str, int]]:
             if not valid_ip(ip):
                 continue
             p = int(port) if port else 443
-            if 1 <= p <= 65535:
+            if p in STD_PORTS and not excluded(ip):
                 out.add((ip, p))
     return out
 
@@ -57,21 +63,20 @@ def extract_region(text: str, tag: str) -> set[tuple[str, int]]:
     注意：这是源站标签，不是实测落点。实测落点由 scan.py 的 trace 定，
     从美国 Runner 测，同一 IP 也可能落 US。"""
     out: set[tuple[str, int]] = set()
+    words = {"JP": "日本", "US": "美国", "SG": "新加坡"}
+    tag_re = re.compile(r"(?<![A-Za-z])" + tag + r"(?![A-Za-z])", re.I)
     for line in text.splitlines():
-        if tag not in line.upper() and not any(w in line for w in ("日本", "美国", "新加坡")):
+        line = line.strip()
+        if not line or line.startswith("#"):
             continue
-        if tag == "JP" and "日本" not in line and "JP" not in line.upper():
-            continue
-        if tag == "US" and "美国" not in line and "US" not in line.upper():
-            continue
-        if tag == "SG" and "新加坡" not in line and "SG" not in line.upper() and "sg" not in line.lower():
+        if not tag_re.search(line) and words[tag] not in line:
             continue
         for m in IP_PORT_RE.finditer(line):
             ip, port = m.group(1), m.group(2)
             if not valid_ip(ip):
                 continue
             p = int(port) if port else 443
-            if 1 <= p <= 65535:
+            if p in STD_PORTS and not excluded(ip):
                 out.add((ip, p))
     return out
 
@@ -192,9 +197,9 @@ def main() -> None:
         ("candidates_all.txt", all_ips),
         ("candidates_no104.txt", no104),
         ("candidates_only104.txt", only104),
-        ("candidates_jp.txt", jp_ips),
-        ("candidates_us.txt", us_ips),
-        ("candidates_sg.txt", sg_ips),
+        ("candidates_jp.txt", {(i, p) for i, p in jp_ips if not i.startswith("104.")}),
+        ("candidates_us.txt", {(i, p) for i, p in us_ips if not i.startswith("104.")}),
+        ("candidates_sg.txt", {(i, p) for i, p in sg_ips if not i.startswith("104.")}),
     ]:
         p = out_dir / name
         p.write_text("".join(

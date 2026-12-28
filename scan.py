@@ -115,7 +115,7 @@ def speed_mbps(ip: str, port: int, nbytes: int = 1_000_000, timeout: float = 10.
             if len(parts) == 2:
                 dt, got = float(parts[0]), float(parts[1])
                 if dt > 0 and got > 0:
-                    return (got / 1_000_000) / dt
+                    return (got * 8 / 1_000_000) / dt
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -143,7 +143,7 @@ def speed_mbps(ip: str, port: int, nbytes: int = 1_000_000, timeout: float = 10.
                     break
                 got += len(chunk)
             dt = time.monotonic() - t0
-        return (got / 1_000_000) / dt if dt > 0 else 0.0
+        return (got * 8 / 1_000_000) / dt if dt > 0 else 0.0
     except Exception:  # noqa: BLE001
         return 0.0
 
@@ -192,6 +192,9 @@ def main() -> None:
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
         rows = [r for r in ex.map(probe, cands) if r]
     print(f"reachable: {len(rows)}/{len(cands)}")
+    if len(rows) < 20:
+        print("FAIL reachable <20, keep previous results (no overwrite)")
+        raise SystemExit(1)
     if rows and min(r["avg_ms"] for r in rows) < 5:
         print("WARNING: 最快 IP 延迟 <5ms，疑似走了代理/出口拦截，"
               "此排名不可用，先关代理再测。")
@@ -221,6 +224,9 @@ def main() -> None:
     # 否则 edgetunnel/CFPilot 会拿到 `#N/A` 这种没法按国家分组的节点。
     ranked = [r for r in rows if r["country"] != "N/A"]
     print(f"ranked (country known): {len(ranked)}/{len(rows)}")
+    if len(ranked) < 10:
+        print("FAIL ranked <10, keep previous results (no overwrite)")
+        raise SystemExit(1)
     for n in (20, 50, 100, 200, 400):
         take = ranked[:n]
         if not take:
