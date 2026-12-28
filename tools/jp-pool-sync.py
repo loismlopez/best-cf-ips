@@ -348,7 +348,7 @@ def update_stats(state, prev_pool, alive_map, suggest_path=None):
         print(f"OK longlived {name} alive {st['alive']}/{st['rounds']} "
               f"({rate:.0%}) avg {avg}ms")
     if suggest_path is not None:
-        atomic_write(suggest_path, "".join(f"{name.rsplit(':',1)[0]}\n"
+        atomic_write(suggest_path, "".join(f"{name}\n"
                                            for _r,_n,name,_s,_a in picked))
         # 真自动收藏（2026-12-15 用户裁决）：达标自动追加进收藏文件，
         # 已有行原样保留不删不改，总数上限 60，黑名单不入
@@ -363,12 +363,12 @@ def update_stats(state, prev_pool, alive_map, suggest_path=None):
         added = []
         for _r, _n, name, _s, _a in picked:
             ip = name.rsplit(":", 1)[0]
-            if ip in have or ip in blocked:
+            if name in have or ip in have or ip in blocked:
                 continue
             if len([l for l in existing if l.strip()]) + len(added) >= 60:
                 print("WARN auto-favorite cap 60 reached, skip rest")
                 break
-            added.append(ip)
+            added.append(name)  # 保留 ip:port
         if added:
             atomic_write(fav_path, "\n".join(
                 [l for l in existing] + added) + "\n")
