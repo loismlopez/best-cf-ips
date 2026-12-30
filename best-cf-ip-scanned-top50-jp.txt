@@ -1,4 +1,4 @@
-# 50 best cf ips scanned at 2026-12-30 22:03 (JP, source order diversified)
+# 50 best cf ips scanned at 2026-12-31 07:29 (JP, source order diversified)
 
 178.239.117.224:443#JP 🇯🇵
 
